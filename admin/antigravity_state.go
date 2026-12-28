@@ -421,6 +421,9 @@ func (h *Handler) antigravityProbeRuntimeAccount(ctx context.Context, row *datab
 // generation request against one model. It is never called by state reads or
 // sync and is the only path that can mark API-key Interactions as verified.
 func (h *Handler) ProbeAntigravityAccountCapabilities(c *gin.Context) {
+	if h.rejectUnmeteredInference(c) {
+		return
+	}
 	id, ok := parseAntigravityAdminAccountID(c)
 	if !ok {
 		return

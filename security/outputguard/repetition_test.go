@@ -6,6 +6,45 @@ import (
 	"testing"
 )
 
+// Compare both ring segments and the exact transition against the definition
+// of a finite period. A partial final repetition is a valid match.
+func TestRepetitionWindowMatchesDirectComparison(t *testing.T) {
+	d := NewRepetitionDetector()
+	check := func(data []byte) {
+		t.Helper()
+		want := 0
+		for p := MinRepetitionPeriod; p <= MaxRepetitionPeriod; p++ {
+			if bytes.Equal(data[p:], data[:len(data)-p]) {
+				want = p
+				break
+			}
+		}
+		split := WindowSizeBytes - MaxRepetitionPeriod - 4
+		for _, head := range []int{0, 1, CheckpointStepBytes, split - 1, split, split + 1, WindowSizeBytes - 1} {
+			d.head = head
+			d.count = int64(WindowSizeBytes + head)
+			copy(d.window[head:], data)
+			copy(d.window[:head], data[WindowSizeBytes-head:])
+			if hit, period := d.CheckTail(); hit != (want != 0) || period != want {
+				t.Fatalf("head=%d hit=%v period=%d, want %d", head, hit, period, want)
+			}
+		}
+	}
+	rng := rand.New(rand.NewSource(753))
+	for p := 1; p <= MaxRepetitionPeriod+1; p++ {
+		pattern := make([]byte, p)
+		rng.Read(pattern)
+		pattern[0] = 0
+		for i := 1; i < p; i++ {
+			pattern[i] |= 1 // one marker per period, even for p=256
+		}
+		data := bytes.Repeat(pattern, WindowSizeBytes/p+1)[:WindowSizeBytes]
+		check(data)
+		data[len(data)-1] ^= 1 // matching prefix, but the full window differs
+		check(data)
+	}
+}
+
 func TestRepetitionDetectorNormalText(t *testing.T) {
 	d := NewRepetitionDetector()
 	// 伪随机非周期数据

@@ -378,5 +378,9 @@ func (h *Handler) ProbeChannelMonitorNow(c *gin.Context) {
 		writeError(c, status, err.Error())
 		return
 	}
+	if h.adminInferenceBlocked() {
+		writeMessage(c, http.StatusOK, "倍率探测完成，"+errUnmeteredInference.Error())
+		return
+	}
 	writeMessage(c, http.StatusOK, "渠道健康与倍率探测完成")
 }

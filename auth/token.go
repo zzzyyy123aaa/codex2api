@@ -92,6 +92,7 @@ func RefreshAccessToken(ctx context.Context, refreshToken string, proxyURL strin
 	} else {
 		client = buildUTLSHTTPClient(proxyURL)
 	}
+	codexTokenRequests.Add(1)
 	resp, err := client.Do(req)
 	if err != nil {
 		var opErr *net.OpError

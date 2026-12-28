@@ -35,7 +35,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v5
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
@@ -70,6 +70,10 @@ jobs:
       - name: Test API key account portal in the browser
         working-directory: frontend
         run: npm run test:key-usage
+
+      - name: Test quota, provider and personal dashboards in the browser
+        working-directory: frontend
+        run: node --experimental-strip-types --test --test-concurrency=1 tests/quotaPacing.browser.test.mjs tests/providerAdmin.browser.test.mjs tests/personalDashboard.browser.test.mjs
 
       - name: Build frontend
         working-directory: frontend
@@ -140,6 +144,58 @@ jobs:
         env:
           CODEX2API_TEST_POSTGRES_DSN: postgres://codex2api_test:test-only@localhost:5432/codex2api_test?sslmode=disable
         run: go test -race -count=1 ./database -run '^(TestPostgresTraceAndCapabilities|TestIntelligenceCheckPostgres|TestPendingAccountTransaction|TestKeyUsageAccountPermissionsPostgres|TestAPIKeyWeeklyQuotaResetPostgres)$'
+
+  quota-acceptance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_USER: tester
+          POSTGRES_PASSWORD: isolated-test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U tester"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports: ['6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      GOMAXPROCS: '2'
+      PGUSER: tester
+      PGPASSWORD: isolated-test
+      QUOTA_TEST_POSTGRES: postgres://tester:isolated-test@127.0.0.1:5432/postgres?sslmode=disable
+      PERSONAL_TEST_POSTGRES: postgres://tester:isolated-test@127.0.0.1:5432/postgres?sslmode=disable
+      PERSONAL_TEST_REDIS: 127.0.0.1:6379
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: Record isolated runner and verify result checker
+        run: |
+          git rev-parse HEAD
+          go version
+          node -v
+          nproc
+          free -m
+          date -u
+          psql -h 127.0.0.1 -d postgres -c 'SELECT version()' -c 'SHOW max_connections'
+          node --test .github/scripts/check-quota-tests.test.mjs
+      - name: Restore baseline and upgrade twice
+        run: bash tools/quota-migration/drill.sh --isolated
+      - name: Check mandatory offline suites
+        run: bash .github/scripts/quota-acceptance.sh
 
   test-race:
     name: test-race (${{ matrix.name }})

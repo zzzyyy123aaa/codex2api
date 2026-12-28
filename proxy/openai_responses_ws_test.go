@@ -136,6 +136,7 @@ func TestExecuteOpenAIResponsesWebsocketDialAndReuse(t *testing.T) {
 
 	account := &auth.Account{
 		DBID:                       41,
+		CredentialGeneration:       17,
 		UpstreamType:               auth.UpstreamOpenAIResponses,
 		BaseURL:                    server.URL,
 		APIKey:                     "sk-test",
@@ -144,7 +145,12 @@ func TestExecuteOpenAIResponsesWebsocketDialAndReuse(t *testing.T) {
 		ResponsesUpstreamTransport: auth.OpenAIResponsesTransportWebsocket,
 	}
 	body := []byte(`{"model":"gpt-5.5","input":"hi"}`)
-	resp, err := ExecuteOpenAIResponsesRequest(context.Background(), account, body, "", nil)
+	var shadow quotaCapture
+	observer := shadow.observer(t, nil)
+	turn := func() context.Context {
+		return withQuotaArrival(context.Background(), observer, "", "responses", "gpt-5.5", "", len(body))
+	}
+	resp, err := ExecuteOpenAIResponsesRequest(turn(), account, body, "", nil)
 	if err != nil {
 		t.Fatalf("first request: %v", err)
 	}
@@ -158,7 +164,10 @@ func TestExecuteOpenAIResponsesWebsocketDialAndReuse(t *testing.T) {
 	}
 
 	next := []byte(`{"model":"gpt-5.5","input":"next","previous_response_id":"resp_one"}`)
-	resp, err = ExecuteOpenAIResponsesRequest(context.Background(), account, next, "", nil)
+	account.Mu().Lock()
+	account.CredentialGeneration++
+	account.Mu().Unlock()
+	resp, err = ExecuteOpenAIResponsesRequest(turn(), account, next, "", nil)
 	if err != nil {
 		t.Fatalf("continuation: %v", err)
 	}
@@ -172,6 +181,10 @@ func TestExecuteOpenAIResponsesWebsocketDialAndReuse(t *testing.T) {
 	}
 	if got := upgrades.Load(); got != 1 {
 		t.Fatalf("upgrades = %d, want 1 reused connection", got)
+	}
+	observer.Close()
+	if len(shadow.starts) != 2 || len(shadow.ends) != 2 || shadow.starts[0].LogicalID == shadow.starts[1].LogicalID || shadow.starts[0].Ref.CredentialGeneration != 17 || shadow.starts[1].Ref != shadow.starts[0].Ref || shadow.ends[1].Result != "completed" {
+		t.Fatal("reused WS connection lost its original credential or reused a turn ID")
 	}
 
 	other := &auth.Account{

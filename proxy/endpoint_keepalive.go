@@ -39,6 +39,7 @@ func readAllLimitedWithContinuousRetryKeepalive(ctx context.Context, reader io.R
 	if int64(len(body)) > limit {
 		return nil, fmt.Errorf("response body exceeds %d bytes", limit)
 	}
+	quotaSendForReader(reader).observeJSON(body)
 	return body, nil
 }
 

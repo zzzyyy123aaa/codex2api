@@ -86,6 +86,9 @@ func (b *anthropicSearchStreamBody) Close() error {
 
 func executeAnthropicCodexRequest(ctx context.Context, account *auth.Account, body, messagesBody []byte, sessionID, proxyURL, apiKey string, deviceCfg *DeviceProfileConfig, headers http.Header, websocket bool) (*http.Response, error) {
 	body, bridge, err := prepareAnthropicCodexWebSearch(body, messagesBody)
+	if bridge != nil && QuotaEnforced(ctx) {
+		return nil, QuotaAdmissionDenied("unsupported_transport")
+	}
 	if err != nil {
 		return nil, ErrBadRequest(err.Error())
 	}

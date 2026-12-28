@@ -121,6 +121,7 @@ func (e *Executor) ExecuteRequestViaWebsocket(
 	account.Mu().RLock()
 	accessToken := account.AccessToken
 	accountIDStr := account.AccountID
+	quota := proxy.CaptureQuotaWireLocked(ctx, account)
 	account.Mu().RUnlock()
 
 	if accessToken == "" {
@@ -167,6 +168,24 @@ func (e *Executor) ExecuteRequestViaWebsocket(
 	proxy.RecordUpstreamUserAgent(ctx, headers.Get("User-Agent"))
 
 	egress.ApplyHeaders(headers)
+	// Custom and global headers have already run. Only bind a handshake
+	// whose actual credentials match this turn's captured principal. Never
+	// let a socket opened in observation mode confer identity after a switch.
+	if quota != nil {
+		credential := account.CodexCredential()
+		handshake := quota.WithHandshake(ctx)
+		authz, workspace := headers.Values("Authorization"), headers.Values("Chatgpt-Account-Id")
+		workspaceOK := len(workspace) == 1 && workspace[0] == credential.Stamp.Workspace
+		if len(workspace) == 0 && credential.Stamp.Workspace == "" && !proxy.QuotaEnforced(ctx) {
+			workspaceOK = true
+		}
+		if workspaceOK && len(authz) == 1 && authz[0] == "Bearer "+accessToken && credential.Bearer == accessToken &&
+			proxy.QuotaHandshakeRef(handshake) == auth.QuotaCredentialRef(credential.Stamp) {
+			ctx = handshake
+		} else if proxy.QuotaEnforced(ctx) {
+			return nil, proxy.QuotaAdmissionDenied("socket_identity")
+		}
+	}
 
 	// 获取或创建连接。无显式会话的请求（stateless 连接 ID）在确定性 cache key
 	// 的槽位池内复用连接，避免持续高 RPM 下逐请求握手触发上游限流。
@@ -196,12 +215,17 @@ func (e *Executor) ExecuteRequestViaWebsocket(
 	var pr *PendingRequest
 	var err2 error
 	acquireStart := time.Now()
+	acquireCtx, stopAcquire := proxy.QuotaSocketAcquireContext(ctx)
 	if prevRespID := strings.TrimSpace(gjson.GetBytes(wsBody, "previous_response_id").String()); prevRespID != "" {
-		wc, pr, poolSessionID, err2 = e.acquireContinuation(ctx, websocketContinuation{
+		wc, pr, poolSessionID, err2 = e.acquireContinuation(acquireCtx, websocketContinuation{
 			responseID: prevRespID, accountID: account.ID(), apiKey: apiKey, identity: proxy.ScopeRecoveredWSPoolKey(ctx, websocketClientIdentity(headers)),
 			model: gjson.GetBytes(wsBody, "model").String(), url: wsURL, proxyURL: requestProxyKey(ctx, account, proxyOverride),
 		})
 		if err2 != nil {
+			if proxy.QuotaEnforced(ctx) && acquireCtx.Err() != nil {
+				err2 = proxy.QuotaAdmissionDenied("permit_expired")
+			}
+			stopAcquire()
 			return nil, err2
 		}
 	}
@@ -223,11 +247,15 @@ func (e *Executor) ExecuteRequestViaWebsocket(
 		poolSessionID = proxy.ScopeCodexFingerprintTransportKey(poolSessionID, account, ginHeaders)
 		baseKey = proxy.ScopeCodexFingerprintTransportKey(baseKey, account, ginHeaders)
 		if proxy.IsStatelessWebsocketSessionID(sessionID) && baseKey != "" && !statelessOneShotEnabled() {
-			wc, pr, poolSessionID, err2 = e.manager.AcquireReusableConnection(ctx, account, wsURL, baseKey, sessionID, statelessConnectionSlots(), headers, proxyOverride)
+			wc, pr, poolSessionID, err2 = e.manager.AcquireReusableConnection(acquireCtx, account, wsURL, baseKey, sessionID, statelessConnectionSlots(), headers, proxyOverride)
 		} else {
-			wc, pr, err2 = e.manager.AcquireConnection(ctx, account, wsURL, poolSessionID, headers, proxyOverride)
+			wc, pr, err2 = e.manager.AcquireConnection(acquireCtx, account, wsURL, poolSessionID, headers, proxyOverride)
 		}
 	}
+	if err2 != nil && proxy.QuotaEnforced(ctx) && acquireCtx.Err() != nil {
+		err2 = proxy.QuotaAdmissionDenied("permit_expired")
+	}
+	stopAcquire()
 	// 取连耗时（busy 排队 + 探活 + 握手）计入本 attempt 的 ws_acquire_ms（issue #413）
 	proxy.AddWsAcquireDuration(ctx, time.Since(acquireStart))
 	if err2 != nil {
@@ -253,7 +281,60 @@ func (e *Executor) ExecuteRequestViaWebsocket(
 		return nil, err
 	}
 	// 发送请求，失败时最多重试 2 次（重建连接）。
-	sendErr := e.sendRequest(wc, wsBody, pr.RequestID)
+	var send *proxy.QuotaSend
+	sendFrame := func() error {
+		send = nil
+		permit, err := quota.PrepareSocket(ctx, wc.quotaRef, wsBody)
+		if err != nil {
+			if proxy.QuotaEnforced(ctx) && proxy.QuotaHandshakeRef(ctx) != wc.quotaRef {
+				// A stale handshake can never carry this credential again.
+				// Do not re-dial inside the denied turn.
+				wc.session.RemovePendingRequest(pr.RequestID)
+				e.manager.DiscardConnection(wc)
+			} else {
+				e.releaseUnsentRequest(wc, pr)
+			}
+			if proxy.QuotaEnforced(ctx) && !proxy.IsQuotaAdmissionError(err) {
+				return proxy.QuotaAdmissionDenied("permit_expired")
+			}
+			return err
+		}
+		defer permit.Abort()
+		consume := permit.SocketGate()
+		err = e.sendRequest(wc, wsBody, pr.RequestID, func() error {
+			if permit.Enforced() && !proxy.SocketQuotaSourceCurrent(account, wc.quotaRef) {
+				return proxy.QuotaAdmissionDenied("credential_changed")
+			}
+			var gateErr error
+			send, gateErr = consume()
+			return gateErr
+		})
+		if err == nil {
+			send.ConfirmWrite()
+			return nil
+		}
+		if send == nil && (permit.Enforced() || proxy.IsQuotaAdmissionError(err)) {
+			e.releaseUnsentRequest(wc, pr)
+			if !proxy.IsQuotaAdmissionError(err) {
+				return proxy.QuotaAdmissionDenied("permit_expired")
+			}
+			return err
+		}
+		if permit.Enforced() {
+			// The peer may have the turn even if the write or lease commit
+			// failed. Discard the socket, never redial or fall back to HTTP.
+			send.TransportFailure(proxy.QuotaAdmissionDenied("write_unknown"))
+			wc.session.RemovePendingRequest(pr.RequestID)
+			e.manager.DiscardConnection(wc)
+			return proxy.QuotaAdmissionDenied("write_unknown")
+		}
+		send.TransportFailure(err)
+		return err
+	}
+	sendErr := sendFrame()
+	if proxy.IsQuotaAdmissionError(sendErr) {
+		return nil, sendErr
+	}
 	if sendErr != nil && gjson.GetBytes(wsBody, "previous_response_id").String() != "" {
 		wc.session.RemovePendingRequest(pr.RequestID)
 		e.manager.DiscardConnection(wc)
@@ -281,7 +362,10 @@ func (e *Executor) ExecuteRequestViaWebsocket(
 			e.releaseUnsentRequest(wc, pr)
 			return nil, err
 		}
-		sendErr = e.sendRequest(wc, wsBody, pr.RequestID)
+		sendErr = sendFrame()
+		if proxy.IsQuotaAdmissionError(sendErr) {
+			return nil, sendErr
+		}
 	}
 	if sendErr != nil {
 		wc.session.RemovePendingRequest(pr.RequestID)
@@ -293,6 +377,7 @@ func (e *Executor) ExecuteRequestViaWebsocket(
 	e.manager.StartHeartbeat(wc)
 
 	return &WsResponse{
+		quota:             send,
 		conn:              wc,
 		silenceExempt:     proxy.ResponsesTurnSilenceExempt(ctx),
 		pendingReq:        pr,
@@ -326,8 +411,18 @@ func actualWebsocketPoolSessionID(wc *WsConnection, fallback string) string {
 	return fallback
 }
 
+// A successful socket write followed by a lost read lease is already an
+// upstream attempt. Leave recovery to the outer transport retry budget.
+type postWriteLeaseError struct{ error }
+
+func (e *postWriteLeaseError) Unwrap() error { return e.error }
+
 func shouldRetryWebsocketSendError(err error) bool {
-	if err == nil {
+	if err == nil || proxy.IsQuotaAdmissionError(err) {
+		return false
+	}
+	var sent *postWriteLeaseError
+	if errors.As(err, &sent) {
 		return false
 	}
 	var closeErr *websocket.CloseError
@@ -489,12 +584,15 @@ func (e *Executor) prepareWebsocketHeadersChecked(ctx context.Context, accessTok
 }
 
 // sendRequest 发送 WebSocket 请求
-func (e *Executor) sendRequest(wc *WsConnection, body []byte, requestID string) error {
+func (e *Executor) sendRequest(wc *WsConnection, body []byte, requestID string, beforeWrite ...func() error) error {
 	if !wc.IsConnected() {
 		return fmt.Errorf("websocket connection is not connected")
 	}
 	if err := wc.ensureReadLeaseForSend(requestID); err != nil {
 		return err
+	}
+	if len(beforeWrite) > 0 {
+		return wc.writeMessage(websocket.TextMessage, body, requestID, beforeWrite[0])
 	}
 	return wc.WriteMessage(websocket.TextMessage, body)
 }
@@ -503,6 +601,7 @@ func (e *Executor) sendRequest(wc *WsConnection, body []byte, requestID string) 
 
 // WsResponse WebSocket 响应包装器
 type WsResponse struct {
+	quota *proxy.QuotaSend
 	model string
 	conn  *WsConnection
 	// Per-response only. A later request reusing conn has a separate policy.
@@ -589,6 +688,7 @@ func (r *WsResponse) ReadStream(callback func(data []byte) bool) error {
 
 // handleMessage 处理单条 WebSocket 消息
 func (r *WsResponse) handleMessage(payload []byte, callback func(data []byte) bool) error {
+	r.quota.ObserveEvent(payload)
 	// 上游错误帧：透传给下游(转成 SSE 错误事件)，而不是转成 Go error 后静默关闭 pipe。
 	// 否则下游只会读到一个底层 read error → 表现为空响应，无从得知具体错误。
 	if errEvent, isErr := r.buildErrorEvent(payload); isErr {
@@ -718,9 +818,12 @@ func compactJSONOneLine(raw string) string {
 // markConnBroken 标记底层连接因上游 WS 异常或下游写入失败而不可复用（幂等，受 mu 保护）。
 func (r *WsResponse) markConnBroken() {
 	r.mu.Lock()
+	// A cancelled reader still needs to report its failed write, even
+	// when Close won the race. Only the current lease may evict a socket.
 	r.connBroken = true
+	closed := r.closed
 	r.mu.Unlock()
-	if r.manager != nil && r.conn != nil {
+	if !closed && r.manager != nil && r.conn != nil {
 		r.manager.DiscardConnection(r.conn)
 	}
 }
@@ -734,6 +837,7 @@ func (r *WsResponse) markStreamCompleted() {
 
 // Close 关闭响应并归还连接
 func (r *WsResponse) Close() error {
+	r.quota.Interrupted()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -867,13 +971,13 @@ func websocketResponseToHTTP(ctx context.Context, wsResp *WsResponse, statusCode
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	unregisterInterrupt := proxy.RegisterResponsesWSInterrupt(ctx, wsResp.interrupt)
+	unregisterInterrupt := proxy.RegisterResponsesWSInterruptWriter(wsResp.quota.WithSocketSource(ctx), wsResp.interruptWithPermit)
 
 	pr, pw := io.Pipe()
 	resp := &http.Response{
 		StatusCode: statusCode,
 		Header:     make(http.Header),
-		Body:       pr,
+		Body:       proxy.ResponsesWSStreamBody(pr, func() { _ = wsResp.Close() }),
 	}
 
 	// 从 HTTP 握手响应中复制头信息
@@ -897,6 +1001,12 @@ func websocketResponseToHTTP(ctx context.Context, wsResp *WsResponse, statusCode
 			outbound.Set("Version", wsResp.upstreamVersion)
 		}
 		resp.Request = &http.Request{Method: http.MethodGet, Header: outbound}
+	}
+	if wsResp != nil && wsResp.quota != nil {
+		if resp.Request == nil {
+			resp.Request = &http.Request{Method: http.MethodGet}
+		}
+		wsResp.quota.SetResponseRef(resp)
 	}
 	// 设置 SSE 响应头
 	resp.Header.Set("Content-Type", "text/event-stream")

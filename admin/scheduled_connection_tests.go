@@ -325,6 +325,11 @@ func (h *Handler) runScheduledConnectionTestSlot(parent context.Context, id int6
 		h.finishScheduledConnectionTestSlot(key, result)
 	}()
 	// Re-read before execution so deletion/disable of an account or plan cancels queued work.
+	if h.adminInferenceBlocked() {
+		result.Status = "skipped"
+		result.Error = errUnmeteredInference.Error()
+		return
+	}
 	if h.store.BackgroundInspectionPaused(time.Now()) {
 		result.Status = "skipped"
 		result.Error = "当前处于巡检暂停时段"

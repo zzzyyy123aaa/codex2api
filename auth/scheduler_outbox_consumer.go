@@ -780,14 +780,31 @@ func (s *Store) writeBackAntigravityConfig(ctx context.Context, raw string, merg
 }
 
 func (s *Store) reloadSchedulerSettings(ctx context.Context) error {
+	s.quotaPolicyMu.Lock()
+	defer s.quotaPolicyMu.Unlock()
+	if s.quotaPlanningStopped.Load() {
+		return context.Canceled
+	}
 	settings, err := s.db.GetSchedulerRuntimeSettings(ctx)
-	if err != nil || settings == nil {
+	if err != nil {
 		return err
 	}
+	if settings == nil || settings.QuotaPolicy == nil || settings.QuotaPolicy.Version < s.QuotaPolicyVersion() {
+		// Never advertise an unconfirmed or rolled back revision as healthy.
+		if s.quotaInstanceID != "" {
+			return database.ErrQuotaPolicyVersion
+		}
+		return nil
+	}
+	s.refreshPolicyFields(settings)
+	s.applyPolicy(settings)
 	s.SetCodexPlanModelAllowlists(settings.CodexPlanModelAllowlists)
 	s.SetCodexModelAutoSyncMode(settings.CodexModelAutoSyncMode)
 	if strings.TrimSpace(os.Getenv("CODEX_SCHEDULER_ENGINE")) == "" {
 		s.SetSchedulerEngine(settings.SchedulerEngine)
+	}
+	if s.quotaInstanceID != "" {
+		return s.db.HeartbeatQuotaInstance(ctx, s.quotaInstanceID, s.QuotaPolicyVersion())
 	}
 	return nil
 }

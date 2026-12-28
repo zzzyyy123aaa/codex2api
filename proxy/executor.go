@@ -591,6 +591,10 @@ func resolveUpstreamSessionID(apiKeyID int64, upstreamSeed, explicitSessionID st
 // useWebsocket 可选：未传时遵循全局强制 WS；传 true/false 时由调用方显式控制。
 // headers 下游请求头，用于设备指纹学习
 func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []byte, sessionID string, proxyOverride string, apiKey string, deviceCfg *DeviceProfileConfig, headers http.Header, useWebsocket ...bool) (upstreamResponse *http.Response, upstreamErr error) {
+	return executeCodexRequest(ctx, account, requestBody, sessionID, proxyOverride, apiKey, deviceCfg, headers, nil, useWebsocket...)
+}
+
+func executeCodexRequest(ctx context.Context, account *auth.Account, requestBody []byte, sessionID string, proxyOverride string, apiKey string, deviceCfg *DeviceProfileConfig, headers http.Header, credential *auth.CodexCredential, useWebsocket ...bool) (upstreamResponse *http.Response, upstreamErr error) {
 	// Defense in depth: this executor sends account.AccessToken to ChatGPT.
 	// Relay/Grok/Antigravity credentials must never cross that provider boundary,
 	// even if a future routing regression selects the wrong account type.
@@ -738,6 +742,7 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 	account.Mu().RLock()
 	accessToken := account.AccessToken
 	proxyURL := account.ProxyURL
+	quota := CaptureQuotaWireLocked(ctx, account)
 	account.Mu().RUnlock()
 
 	// 代理池优先级: proxyOverride (来自 NextProxy) > account.ProxyURL
@@ -746,6 +751,12 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 	}
 	proxyURL = requestProxyURL(ctx, proxyURL)
 
+	if credential != nil {
+		accessToken = credential.Bearer
+		if quota != nil {
+			quota.ref = auth.QuotaCredentialRef(credential.Stamp)
+		}
+	}
 	isAgentIdentity := account.IsCodexAgentIdentity()
 	// Agent Identity 无 access_token，鉴权靠 AgentAssertion；请求前确保 task 已注册。
 	if isAgentIdentity {
@@ -810,9 +821,19 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 	var pipelineFile *os.File
 	var routingHeaders http.Header
 	requestModel := strings.Clone(gjson.GetBytes(requestBody, "model").String())
+	if quota != nil {
+		quota.model = quotaLabel(requestModel)
+	}
 	// 安装标识头按最终出站请求体对齐；生图队列会在等待上游前清空 requestBody。
 	requestInstallationID := strings.Clone(codexClientInstallationID(requestBody))
 	if pipeline := pipelineFromContext(ctx); pipeline != nil {
+		if QuotaEnforced(ctx) && !validQuotaPayload(requestBody) {
+			releaseQuotaSelection(ctx)
+			return nil, QuotaAdmissionDenied("ambiguous_payload")
+		}
+		if quota != nil {
+			quota.capturePayload(requestBody)
+		}
 		var err error
 		pipelineFile, err = pipeline.spool(outboundBody)
 		if err != nil {
@@ -826,7 +847,7 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 		requestBody = nil
 		outboundBody = nil
 	}
-	send := func() (*http.Response, error) {
+	send := func(accessToken string) (*http.Response, error) {
 		var reader io.Reader = bytes.NewReader(outboundBody)
 		var input *os.File
 		if pipelineFile != nil {
@@ -873,6 +894,12 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 		egress.ApplyHeaders(req.Header)
 		logCodexFingerprintDebug("http", account, egress.DialProxyURL, req.Header)
 
+		if credential != nil {
+			authz, workspace := req.Header.Values("Authorization"), req.Header.Values("Chatgpt-Account-Id")
+			if len(authz) != 1 || authz[0] != "Bearer "+credential.Bearer || len(workspace) != 1 || workspace[0] != credential.Stamp.Workspace || account.CodexCredential().Stamp != credential.Stamp || ctx.Err() != nil {
+				return nil, auth.ErrCodexWait
+			}
+		}
 		if err := ConsumeAPIKeyModelRequestQuota(ctx, requestModel); err != nil {
 			return nil, err
 		}
@@ -880,7 +907,7 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 			pipeline.Release()
 			log.Printf("[image-pipeline] job=%d stage=waiting_upstream request_bytes=%d", pipeline.jobID, req.ContentLength)
 		}
-		resp, err := doTracedUpstreamRequest(client, req, account, proxyURL)
+		resp, err := quota.doHTTP(client, req, account, proxyURL, requestBody)
 		if err != nil {
 			if shouldRecyclePooledClient(err) {
 				recycleRequestClient(ctx, account, proxyURL)
@@ -890,7 +917,7 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 		return resp, nil
 	}
 
-	resp, err := send()
+	resp, err := send(accessToken)
 	if err != nil {
 		return nil, err
 	}
@@ -901,7 +928,7 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 		_ = resp.Body.Close()
 		if auth.IsAgentIdentityTaskInvalidResponse(resp.StatusCode, peeked) {
 			if regErr := EnsureCodexAgentIdentityTaskFunc(ctx, account, true); regErr == nil {
-				return send()
+				return send(accessToken)
 			}
 		}
 		// 非 task 失效或重注册失败：把已读走的 body 还原后原样返回给上层错误处理。
@@ -912,6 +939,11 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 }
 
 func ExecuteOpenAIResponsesRequest(ctx context.Context, account *auth.Account, requestBody []byte, proxyOverride string, headers http.Header) (upstreamResponse *http.Response, upstreamErr error) {
+	if ctx != nil {
+		if attempt, ok := ctx.Value(providerAttemptKey{}).(*providerAttempt); ok && attempt != nil {
+			return attempt.execute(ctx, account, requestBody)
+		}
+	}
 	ctx, identityMode := withOpenAIResponsesIdentitySnapshot(ctx, account)
 	resetUpstreamUserAgentAudit(ctx)
 	resetWsAcquireAudit(ctx)
@@ -932,6 +964,7 @@ func ExecuteOpenAIResponsesRequest(ctx context.Context, account *auth.Account, r
 	baseURL, apiKey := account.OpenAIResponsesCredentials()
 	account.Mu().RLock()
 	proxyURL := account.ProxyURL
+	quota := captureQuotaRelayLocked(ctx, account, baseURL, apiKey)
 	account.Mu().RUnlock()
 	if proxyOverride != "" {
 		proxyURL = proxyOverride
@@ -963,7 +996,7 @@ func ExecuteOpenAIResponsesRequest(ctx context.Context, account *auth.Account, r
 	// 账号自行打开的 Responses WebSocket。生图仍走下面的 HTTP。
 	// 握手失败由执行器返回上游状态或传输错误，这里不改回 HTTP。
 	if openAIResponsesRelayUsesUpstreamWebsocket(account, requestBody) {
-		return executeOpenAIResponsesWebsocket(ctx, account, requestBody, proxyURL, headers, baseURL, apiKey, identityMode)
+		return executeOpenAIResponsesWebsocket(ctx, account, requestBody, proxyURL, headers, baseURL, apiKey, identityMode, quota)
 	}
 	// stream_id belongs to the WebSocket envelope, including when an ingress
 	// lane falls back to HTTP. Keep nested tool/input IDs untouched.
@@ -986,7 +1019,7 @@ func ExecuteOpenAIResponsesRequest(ctx context.Context, account *auth.Account, r
 		if err := ConsumeAPIKeyModelRequestQuota(ctx, gjson.GetBytes(body, "model").String()); err != nil {
 			return nil, err
 		}
-		resp, err := doTracedUpstreamRequest(client, req, account, proxyURL)
+		resp, err := quota.doHTTP(client, req, account, proxyURL, body)
 		if err != nil {
 			if shouldRecyclePooledClient(err) {
 				recycleRequestClient(ctx, account, proxyURL)
@@ -1174,6 +1207,7 @@ func ExecuteOpenAIResponsesCompactRequest(ctx context.Context, account *auth.Acc
 	baseURL, apiKey := account.OpenAIResponsesCredentials()
 	account.Mu().RLock()
 	proxyURL := account.ProxyURL
+	quota := captureQuotaRelayLocked(ctx, account, baseURL, apiKey)
 	account.Mu().RUnlock()
 	if proxyOverride != "" {
 		proxyURL = proxyOverride
@@ -1197,7 +1231,7 @@ func ExecuteOpenAIResponsesCompactRequest(ctx context.Context, account *auth.Acc
 	if err := ConsumeAPIKeyModelRequestQuota(ctx, gjson.GetBytes(requestBody, "model").String()); err != nil {
 		return nil, err
 	}
-	resp, err := doTracedUpstreamRequest(getPooledClient(account, proxyURL), req, account, proxyURL)
+	resp, err := quota.doHTTP(getPooledClient(account, proxyURL), req, account, proxyURL, requestBody)
 	if err != nil {
 		if shouldRecyclePooledClient(err) {
 			recyclePooledClient(account, proxyURL)
@@ -1233,6 +1267,7 @@ func ExecuteCompactRequest(ctx context.Context, account *auth.Account, requestBo
 	account.Mu().RLock()
 	accessToken := account.AccessToken
 	proxyURL := account.ProxyURL
+	quota := CaptureQuotaWireLocked(ctx, account)
 	account.Mu().RUnlock()
 
 	if proxyOverride != "" {
@@ -1296,7 +1331,7 @@ func ExecuteCompactRequest(ctx context.Context, account *auth.Account, requestBo
 	if err := ConsumeAPIKeyModelRequestQuota(ctx, gjson.GetBytes(requestBody, "model").String()); err != nil {
 		return nil, err
 	}
-	resp, err := doTracedUpstreamRequest(client, req, account, proxyURL)
+	resp, err := quota.doHTTP(client, req, account, proxyURL, requestBody)
 	if err != nil {
 		if shouldRecyclePooledClient(err) {
 			recyclePooledClient(account, proxyURL)
@@ -1716,6 +1751,7 @@ func ReadSSEStream(body io.Reader, callback func(data []byte) bool) error {
 // ReadSSEStreamWithEvent preserves the optional SSE event field while keeping
 // ReadSSEStream's data-only API compatible for existing callers.
 func ReadSSEStreamWithEvent(body io.Reader, callback func(event string, data []byte) bool) error {
+	quota := quotaSendForReader(body)
 	// 使用 sync.Pool 复用缓冲区，减少 GC 压力
 	buf := sseBufferPool.Get().([]byte)
 	defer sseBufferPool.Put(buf)
@@ -1749,6 +1785,9 @@ func ReadSSEStreamWithEvent(body io.Reader, callback func(event string, data []b
 			data = bytes.Join(dataLines, []byte("\n"))
 		}
 		isDone := bytes.Equal(data, []byte("[DONE]"))
+		if quota != nil {
+			quota.observeSSE(event, data)
+		}
 		keepReading := !isDone && callback(event, data)
 		// 清掉 backing array 中的切片引用，避免最后一个大事件一直被
 		// dataLines 的容量槽位持有到整条流结束。

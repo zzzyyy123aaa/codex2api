@@ -1,0 +1,186 @@
+// This file is a go test overlay for the pinned RelayKit checkout only.
+// It is deliberately absent from the gateway module's dependency graph.
+package relayconvert_test
+
+import (
+	"encoding/json"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert/convmeta"
+	"github.com/QuantumNous/new-api/relaykit/types"
+)
+
+type protocolInput struct {
+	ID, From, Kind, Body string
+	Frames               []string
+}
+
+type protocolObservation struct {
+	ID          string            `json:"id"`
+	Rejected    bool              `json:"rejected"`
+	Diagnostics []string          `json:"diagnostics"`
+	Outputs     []json.RawMessage `json:"outputs"`
+}
+
+func TestProtocolProbe(t *testing.T) {
+	data, err := os.ReadFile(os.Getenv("CODEX_COMPARE_INPUT"))
+	var cases []protocolInput
+	if err != nil || json.Unmarshal(data, &cases) != nil || len(cases) == 0 {
+		t.Fatal("missing or invalid protocol cases")
+	}
+	out := make([]protocolObservation, len(cases))
+	for i, tc := range cases {
+		obs := &out[i]
+		obs.ID = tc.ID
+		obs.Diagnostics = []string{}
+		obs.Outputs = []json.RawMessage{}
+		obs.run(t, tc)
+	}
+	data, err = json.Marshal(out)
+	if err != nil || os.WriteFile(os.Getenv("CODEX_COMPARE_OUTPUT"), data, 0600) != nil {
+		t.Fatal("cannot write protocol observations")
+	}
+}
+
+func (o *protocolObservation) diagnostics(ds []types.ConversionDiagnostic) {
+	for _, d := range ds {
+		// Messages and paths can contain caller-controlled values.
+		o.Diagnostics = append(o.Diagnostics, d.Code)
+	}
+}
+
+func (o *protocolObservation) reject(reason string) {
+	o.Rejected = true
+	o.Diagnostics = append(o.Diagnostics, reason)
+}
+
+func (o *protocolObservation) emit(t *testing.T, value any) {
+	// The stream API pairs an SSE event name with its data object.
+	// Save the data immediately, before consuming the next frame.
+	if event, ok := value.(relayconvert.ChatToResponsesStreamEvent); ok {
+		value = event.Payload
+	}
+	data, err := json.Marshal(value)
+	if err != nil || value == nil {
+		t.Fatal("unexpected converter output")
+	}
+	o.Outputs = append(o.Outputs, data)
+}
+
+func (o *protocolObservation) run(t *testing.T, tc protocolInput) {
+	ctx := t.Context()
+	info := &convmeta.Values{
+		OriginModelName: "mini", UpstreamModelName: "mini",
+		ChannelMetaAttached: true, IsStream: tc.Kind == "sse",
+	}
+	// Requests and replies share a canonical ID. The legacy response-only
+	// aliases resolve to it before the registry returns its recorded steps.
+	converter := relayconvert.ConverterOpenAIChatToOpenAIResponses
+	if tc.From == "responses" {
+		converter = relayconvert.ConverterOpenAIResponsesToOpenAIChat
+	} else if tc.From != "chat" {
+		t.Fatal("unexpected protocol")
+	}
+
+	switch tc.Kind {
+	case "request":
+		var in any = new(dto.GeneralOpenAIRequest)
+		if tc.From == "responses" {
+			in = new(dto.OpenAIResponsesRequest)
+		}
+		if json.Unmarshal([]byte(tc.Body), in) != nil {
+			o.reject("request_decode")
+			return
+		}
+		result, err := relayconvert.ConvertRequestByID(ctx, info, converter, in)
+		if result != nil {
+			o.diagnostics(result.Diagnostics)
+		}
+		if err != nil {
+			switch {
+			case strings.Contains(err.Error(), "does not support stateful fields"):
+				o.reject("unsupported_stateful_fields")
+			case strings.Contains(err.Error(), "n>1"):
+				o.reject("multiple_choices")
+			default:
+				o.reject("request_conversion")
+			}
+			return
+		}
+		if result == nil || len(result.Steps) != 1 || result.Steps[0].Converter != converter {
+			t.Fatal("unexpected request conversion path")
+		}
+		o.emit(t, result.Value)
+	case "json":
+		var in any = new(dto.OpenAITextResponse)
+		if tc.From == "responses" {
+			in = new(dto.OpenAIResponsesResponse)
+		}
+		if json.Unmarshal([]byte(tc.Body), in) != nil {
+			o.reject("response_decode")
+			return
+		}
+		result, err := relayconvert.ConvertResponseByID(ctx, info, converter, in)
+		if result != nil {
+			o.diagnostics(result.Diagnostics)
+		}
+		if err != nil {
+			o.reject("response_conversion")
+			return
+		}
+		if result == nil || len(result.Steps) != 1 || result.Steps[0].Converter != converter {
+			t.Fatal("unexpected response conversion path")
+		}
+		o.emit(t, result.Value)
+	case "sse":
+		o.stream(t, info, converter, tc)
+	default:
+		t.Fatal("unexpected case kind")
+	}
+}
+
+func (o *protocolObservation) stream(t *testing.T, info *convmeta.Values, converter string, tc protocolInput) {
+	ctx := t.Context()
+	state, err := relayconvert.NewResponseStreamStateByID(converter, relayconvert.ResponseStreamOptions{
+		Model: "mini", ID: "stream_fixture", Created: 1700000000,
+		IncludeUsage: true, EmitSequenceNumber: true,
+	})
+	if err != nil || state == nil || len(state.Steps) != 1 || state.Steps[0].Converter != converter {
+		t.Fatal("unexpected stream conversion path")
+	}
+	defer func() { o.diagnostics(state.Diagnostics()) }()
+	for _, frame := range tc.Frames {
+		if frame == "[DONE]" {
+			break
+		}
+		var in any = new(dto.ChatCompletionsStreamResponse)
+		if tc.From == "responses" {
+			in = new(dto.ResponsesStreamResponse)
+		}
+		if json.Unmarshal([]byte(frame), in) != nil {
+			o.reject("stream_decode")
+			return
+		}
+		batch, err := relayconvert.ConvertStreamResponseChunk(ctx, info, state, in)
+		for _, chunk := range batch {
+			o.emit(t, chunk.Value)
+		}
+		if err != nil {
+			o.reject("stream_conversion")
+			return
+		}
+	}
+	// Observe the library's own EOF behavior even on a truncated stream.
+	// No application terminal or [DONE] marker is supplied by the probe.
+	tail, err := relayconvert.FinalizeStreamResponse(ctx, info, state)
+	for _, chunk := range tail {
+		o.emit(t, chunk.Value)
+	}
+	if err != nil {
+		o.reject("stream_finalize")
+	}
+}

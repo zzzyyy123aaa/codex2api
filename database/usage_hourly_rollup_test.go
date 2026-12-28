@@ -610,7 +610,24 @@ func TestUsageHourlyRollupRebuildsAfterDeletedRows(t *testing.T) {
 	if db.usageHourlyRollupUsable(ctx) {
 		t.Fatal("deleted rows must disable rollup reads")
 	}
-	db.repairUsageHourly(ctx)
+	// The failed read already notified the maintainer. A second repair can
+	// see ready=0 between its reset and backfill and return immediately.
+	// Wait for the original repair, without scheduling another one.
+	wait, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	for {
+		var done bool
+		if err := db.conn.QueryRowContext(wait, `SELECT ready=1 AND last_log_id=(SELECT MAX(id) FROM usage_logs)
+			FROM usage_log_hourly_state WHERE id=1`).Scan(&done); err != nil {
+			t.Fatal(err)
+		}
+		if done {
+			break
+		}
+		if !sleepContext(wait, 5*time.Millisecond) {
+			t.Fatal("hourly maintainer did not rebuild the deleted rows in time")
+		}
+	}
 	assertUsageHourlyMatchesLogs(t, db)
 	if !db.usageHourlyRollupUsable(ctx) {
 		t.Fatal("rollup should be usable after the rebuild")

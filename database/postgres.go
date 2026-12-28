@@ -201,6 +201,8 @@ type sqlExecer interface {
 
 // DB PostgreSQL 数据库操作
 type DB struct {
+	quotaBudgetClock func() time.Time // isolated tests only; set before first admission
+
 	conn              *sql.DB
 	driver            string
 	authCacheScope    string
@@ -232,6 +234,8 @@ type DB struct {
 	logFlushNotify        chan struct{}
 	accountInsertMu       sync.Mutex
 	sqliteWriteSem        chan struct{}
+	quotaCommits          quotaCommitQueue
+	quotaPermitSlots      chan struct{}
 	sqliteSingleConn      bool
 	channelMonitorOnce    sync.Once
 	channelMonitorInitErr error
@@ -420,6 +424,7 @@ func New(driver string, dsn string, schema ...string) (*DB, error) {
 
 	// ==================== 连接池优化 ====================
 	if driver == "sqlite" {
+		conn = openQuotaSQLite(conn, dsn)
 		if sqliteSingleConn {
 			conn.SetMaxOpenConns(1)
 			conn.SetMaxIdleConns(1)
@@ -454,6 +459,10 @@ func New(driver string, dsn string, schema ...string) (*DB, error) {
 	db.usageHourlyRepairNotify = make(chan struct{}, 1)
 	if db.isSQLite() {
 		db.sqliteWriteSem = make(chan struct{}, 1)
+	} else {
+		// Leave pool capacity for quotes, revocations and the shadow writer.
+		// This limits simultaneous short ledger transactions, not sends.
+		db.quotaPermitSlots = make(chan struct{}, 16)
 	}
 	db.authCacheScope = apiKeyAuthDatabaseScope(driver, dsn, pgSchema)
 	db.SetUsageLogConfig(defaultUsageLogMode, defaultUsageLogBatchSize, defaultUsageLogFlushIntervalSeconds)
@@ -611,6 +620,15 @@ func New(driver string, dsn string, schema ...string) (*DB, error) {
 			log.Printf("回填提示词风险画像失败，将在下次启动继续: %v", err)
 		}
 	})
+	if !fromSchemaTemplate {
+		db.RunBackgroundTask(func(ctx context.Context) {
+			if err := db.ensureQuotaReservationIndexes(ctx); errors.Is(err, errQuotaSQLiteMaintenance) {
+				log.Print(err)
+			} else if err != nil && !errors.Is(err, context.Canceled) {
+				log.Printf("更新额度恢复索引失败，将在下次启动重试: %v", err)
+			}
+		})
+	}
 	if !db.isSQLite() {
 		db.RunBackgroundTask(func(taskCtx context.Context) {
 			if err := db.ensureUsageLogsGenerationIndex(taskCtx); err != nil && !errors.Is(err, context.Canceled) {
@@ -620,6 +638,29 @@ func New(driver string, dsn string, schema ...string) (*DB, error) {
 	}
 
 	return db, nil
+}
+
+var usageLogsDeferredIndexes = [...]struct{ name, definition string }{
+	{"idx_usage_logs_account_generation_created_at", "(account_id, credential_generation, created_at)"},
+	{"idx_usage_logs_request_id", "(request_id) WHERE request_id <> ''"},
+	{"idx_usage_logs_upstream_request_id", "(upstream_request_id) WHERE upstream_request_id <> ''"},
+}
+
+// The migration already holds the table lock from ALTER TABLE. Only an
+// ordinary heap without a single allocated page can finish these indexes in
+// that transaction. Otherwise leave the work to the online builder. Starting
+// a concurrent build on a fresh database can deadlock the next replica's DDL.
+func usageLogsEmptyHeapIndexes() string {
+	var b strings.Builder
+	b.WriteString(`DO $empty_heap$ BEGIN
+		IF EXISTS (SELECT 1 FROM pg_class WHERE oid = 'usage_logs'::regclass AND relkind = 'r')
+		   AND pg_relation_size('usage_logs'::regclass) = 0 THEN
+	`)
+	for _, idx := range usageLogsDeferredIndexes {
+		b.WriteString("CREATE INDEX IF NOT EXISTS " + quotePostgresIdent(idx.name) + " ON usage_logs" + idx.definition + ";\n")
+	}
+	b.WriteString(`END IF; END; $empty_heap$;`)
+	return b.String()
 }
 
 // ensureUsageLogsGenerationIndex 在启动后台在线构建 usage_logs 的代际聚合索引。
@@ -651,11 +692,7 @@ func (db *DB) ensureUsageLogsGenerationIndex(parent context.Context) error {
 			log.Printf("释放 usage_logs 索引构建锁失败: %v", err)
 		}
 	}()
-	for _, index := range []struct{ name, definition string }{
-		{"idx_usage_logs_account_generation_created_at", "(account_id, credential_generation, created_at)"},
-		{"idx_usage_logs_request_id", "(request_id) WHERE request_id <> ''"},
-		{"idx_usage_logs_upstream_request_id", "(upstream_request_id) WHERE upstream_request_id <> ''"},
-	} {
+	for _, index := range usageLogsDeferredIndexes {
 		if err := ensureUsageLogsOnlineIndex(ctx, conn, index.name, index.definition); err != nil {
 			return err
 		}
@@ -1147,6 +1184,29 @@ func (db *DB) notifyLogFlush() {
 	}
 }
 
+// runPostgresSchemaBatch 只用于初始建表批次。其他实例在 usage_logs 上在线建索引时，
+// 可能与本批次的 ALTER TABLE 死锁。无参数的整批 SQL 在一个隐式事务内执行，
+// 仅在 PostgreSQL 确认因死锁回滚后重试，不重放后续迁移或结果不明的写入。
+func runPostgresSchemaBatch(ctx context.Context, exec func() error) error {
+	const maxAttempts = 4
+	for attempt := 1; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := exec()
+		var pgErr *pgconn.PgError
+		if err == nil || attempt >= maxAttempts || !errors.As(err, &pgErr) || pgErr.Code != "40P01" {
+			return err
+		}
+		log.Printf("PostgreSQL 初始迁移死锁已回滚 (40P01)，准备第 %d/%d 次尝试", attempt+1, maxAttempts)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(25 * time.Millisecond << (attempt - 1)):
+		}
+	}
+}
+
 // migrate 自动建表
 func (db *DB) migrate(ctx context.Context) error {
 	if db.isSQLite() {
@@ -1350,10 +1410,8 @@ func (db *DB) migrate(ctx context.Context) error {
 	ALTER TABLE usage_logs ADD COLUMN IF NOT EXISTS upstream_error_kind VARCHAR(64) DEFAULT '';
 	ALTER TABLE usage_logs ADD COLUMN IF NOT EXISTS error_message TEXT DEFAULT '';
 	ALTER TABLE usage_logs ADD COLUMN IF NOT EXISTS credential_generation BIGINT NOT NULL DEFAULT 0;
-	-- idx_usage_logs_account_generation_created_at 不在此批次内创建：usage_logs 是
-	-- 生产最大表，非 CONCURRENTLY 建索引会持锁阻塞写入，且本批次运行在 10 秒启动
-	-- 超时的单个隐式事务里，大表下会超时回滚导致启动崩溃循环。改由
-	-- ensureUsageLogsGenerationIndex 在启动后用 CREATE INDEX CONCURRENTLY 在线构建。
+	-- 只在零页空表的迁移事务内建索引。已有数据继续走后台在线构建。
+	` + usageLogsEmptyHeapIndexes() + `
 	-- 上游渠道（codex/grok），写入时按调度账号固化，供仪表盘/用量分渠道聚合
 	ALTER TABLE usage_logs ADD COLUMN IF NOT EXISTS channel VARCHAR(16) DEFAULT '';
 	ALTER TABLE usage_logs ALTER COLUMN reasoning_effort TYPE VARCHAR(100);
@@ -1884,8 +1942,31 @@ func (db *DB) migrate(ctx context.Context) error {
 	CREATE INDEX IF NOT EXISTS idx_image_assets_created ON image_assets(created_at);
 	CREATE INDEX IF NOT EXISTS idx_image_assets_job_id ON image_assets(job_id);
 	`
-	_, err := db.conn.ExecContext(ctx, query)
-	if err != nil {
+	if err := runPostgresSchemaBatch(ctx, func() error {
+		_, err := db.conn.ExecContext(ctx, query)
+		return err
+	}); err != nil {
+		return err
+	}
+	if err := db.migrateProviders(ctx); err != nil {
+		return err
+	}
+	if err := db.migratePersonalOAuth(ctx); err != nil {
+		return err
+	}
+	if err := db.migrateQuotaShadow(ctx); err != nil {
+		return err
+	}
+	if err := db.migrateQuotaBudget(ctx); err != nil {
+		return err
+	}
+	if err := db.migrateQuotaDemandBuckets(ctx); err != nil {
+		return err
+	}
+	if err := db.migrateQuotaPolicy(ctx); err != nil {
+		return err
+	}
+	if err := db.migrateQuotaPlans(ctx); err != nil {
 		return err
 	}
 	if err := db.installSchedulerOutboxTriggers(ctx); err != nil {
@@ -1916,7 +1997,7 @@ func (db *DB) migrate(ctx context.Context) error {
 	`
 	migrateCtx, migrateCancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer migrateCancel()
-	if _, err = db.conn.ExecContext(migrateCtx, migrateQuery); err != nil {
+	if _, err := db.conn.ExecContext(migrateCtx, migrateQuery); err != nil {
 		return err
 	}
 	return db.runDataMigrationsWithTimeout()
@@ -2545,6 +2626,7 @@ func NormalizeModelsListReadMaxBytes(value int64) int64 {
 
 // SystemSettings 运行时设置项
 type SystemSettings struct {
+	QuotaPolicy                        *QuotaPolicy
 	SiteName                           string
 	SiteLogo                           string
 	BackgroundConfig                   string // JSON: {"image":"...","opacity":18,"blur":0}
@@ -2821,6 +2903,8 @@ func NormalizeSchedulerEngine(value string, legacyFastEnabled bool) string {
 // GetSystemSettings 加载全局设置
 func (db *DB) GetSystemSettings(ctx context.Context) (*SystemSettings, error) {
 	s := &SystemSettings{}
+	var quotaRaw string
+	var quotaRevision int64
 	// 模板缓存列仍留在表里，读取后丢弃，避免改动既有 SELECT 列序。
 	var ignoredTurnStateTemplateCache bool
 	var ignoredTurnStateAccountMode string
@@ -2950,7 +3034,8 @@ func (db *DB) GetSystemSettings(ctx context.Context) (*SystemSettings, error) {
 		       COALESCE(background_quiet_hours, '[]'),
 		       COALESCE(claude_oauth_keepalive_enabled, false),
 		       codex_plan_model_allowlists, codex_model_auto_sync_mode,
-		       COALESCE(disable_chat_completions, false), COALESCE(persistent_settings, '{}'), upstream_header_overrides, codex_ws_fallback
+		       COALESCE(disable_chat_completions, false), COALESCE(persistent_settings, '{}'), upstream_header_overrides, codex_ws_fallback,
+		       (SELECT payload FROM quota_policy WHERE id=1), (SELECT version FROM quota_policy WHERE id=1)
 			FROM system_settings WHERE id = 1
 		`).Scan(
 		&s.SiteName, &s.SiteLogo,
@@ -3043,11 +3128,15 @@ func (db *DB) GetSystemSettings(ctx context.Context) (*SystemSettings, error) {
 		&s.AutoResetCredits5hExhaustionEnabled,
 		&s.CodexWSDownstreamKeepaliveSlots, &s.BackgroundQuietHours, &s.ClaudeOAuthKeepaliveEnabled,
 		&codexPlanModelAllowlists, &s.CodexModelAutoSyncMode, &s.DisableChatCompletions, &s.PersistentSettingsJSON, &upstreamHeaderOverrides, &s.CodexWSFallbackJSON,
+		&quotaRaw, &quotaRevision,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
+		return nil, err
+	}
+	if err := s.decodeQuotaPolicy(quotaRaw, quotaRevision); err != nil {
 		return nil, err
 	}
 	if err := json.Unmarshal([]byte(codexPlanModelAllowlists), &s.CodexPlanModelAllowlists); err != nil {
@@ -3217,7 +3306,12 @@ type systemSettingsExecer interface {
 // codex_synced_cli_version 与 model_pricing_* 由各自的窄更新独立维护；冲突更新时
 // 保留数据库当前值，避免管理员保存其他设置时回滚后台同步刚写入的数据。
 func (db *DB) UpdateSystemSettings(ctx context.Context, s *SystemSettings) error {
-	return updateSystemSettingsWithExecer(ctx, db.conn, s)
+	return db.withWriteTx(ctx, func(tx *sql.Tx) error {
+		if err := db.guardSchedulerWrite(ctx, tx, s); err != nil {
+			return err
+		}
+		return updateSystemSettingsWithExecer(ctx, tx, s)
+	})
 }
 
 // updateSystemSettingsWithExecer 执行全局设置 upsert。它不关心调用方是
@@ -7902,6 +7996,11 @@ func (db *DB) UpdateAccountSchedulerMetadata(ctx context.Context, id int64, scor
 			return err
 		}
 		defer tx.Rollback()
+		if (&AccountRow{Credentials: credentialUpdates}).GetCredentialBool("ignore_usage_limit_status_override") {
+			if err := db.guardQuotaBypass(ctx, tx, "ignore_usage_limit_status_override"); err != nil {
+				return err
+			}
+		}
 
 		if groupIDs.Set {
 			if err := db.intelligenceManualMutationTx(ctx, tx, []int64{id}, false); err != nil {
@@ -7961,6 +8060,9 @@ func (db *DB) UpdateAccountSchedulerMetadata(ctx context.Context, id int64, scor
 		}
 		if len(credentialUpdates) > 0 {
 			current := decodeCredentials(currentRaw)
+			if providerMetadataConflict(current, credentialUpdates) {
+				return ErrProviderConflict
+			}
 			merged := mergeCredentialMaps(cloneCredentialUpdates(current), credentialUpdates)
 			identityChanged := grokIdentityCredentialChanged(current, merged) || codexIdentityCredentialChanged(current, merged)
 			credJSON, err := json.Marshal(encryptSensitiveCredentials(merged))
@@ -8186,6 +8288,9 @@ func (db *DB) batchUpdateAccountCredentials(ctx context.Context, tx *sql.Tx, cur
 		identityQuery = `UPDATE accounts SET credentials = $1::jsonb, credential_generation = credential_generation + 1, updated_at = CURRENT_TIMESTAMP WHERE id = $2`
 	}
 	for id, credentials := range current {
+		if providerMetadataConflict(credentials, updates) {
+			return ErrProviderConflict
+		}
 		// Each account can start with a different value. Compare independently
 		// so an idempotent update for one row does not inherit another row's
 		// generation bump.
@@ -8343,18 +8448,29 @@ func (db *DB) UpdateAccountCredit(ctx context.Context, id int64, creditEnabled, 
 	query := "UPDATE accounts SET " + strings.Join(setClauses, ", ") + fmt.Sprintf(" WHERE id = $%d", argIdx)
 	args = append(args, id)
 
-	res, err := db.conn.ExecContext(ctx, query, args...)
-	if err != nil {
-		return err
-	}
-	affected, err := res.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if affected == 0 {
-		return sql.ErrNoRows
-	}
-	return nil
+	return db.withWriteTx(ctx, func(tx *sql.Tx) error {
+		if creditEnabled != nil && *creditEnabled || creditSkipUsageWindow != nil && *creditSkipUsageWindow {
+			field := "credit_enabled"
+			if creditSkipUsageWindow != nil && *creditSkipUsageWindow {
+				field = "credit_skip_usage_window"
+			}
+			if err := db.guardQuotaBypass(ctx, tx, field); err != nil {
+				return err
+			}
+		}
+		res, err := tx.ExecContext(ctx, query, args...)
+		if err != nil {
+			return err
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if affected == 0 {
+			return sql.ErrNoRows
+		}
+		return nil
+	})
 }
 
 // UpdateCredentials 原子合并更新账号的 credentials（JSONB || 运算符，不覆盖已有字段）
@@ -8373,7 +8489,7 @@ func (db *DB) updateCredentialsReadMerge(ctx context.Context, id int64, credenti
 	}
 	defer tx.Rollback()
 
-	selectQuery := `SELECT credentials FROM accounts WHERE id = $1`
+	selectQuery := `SELECT credentials FROM accounts WHERE id = $1 AND COALESCE(type,'') <> 'provider_api'`
 	selectQuery += ` FOR UPDATE`
 
 	var currentRaw interface{}
@@ -8440,7 +8556,7 @@ func (db *DB) updateCredentialsSQLite(ctx context.Context, id int64, credentials
 		args = append(args, id)
 
 		query := fmt.Sprintf(
-			`UPDATE accounts SET credentials = json_set(COALESCE(NULLIF(credentials, ''), '{}'), %s), updated_at = CURRENT_TIMESTAMP WHERE id = $%d`,
+			`UPDATE accounts SET credentials = json_set(COALESCE(NULLIF(credentials, ''), '{}'), %s), updated_at = CURRENT_TIMESTAMP WHERE id = $%d AND COALESCE(type,'') <> 'provider_api'`,
 			strings.Join(jsonSetArgs, ", "), argIdx,
 		)
 		res, err := db.conn.ExecContext(ctx, query, args...)
@@ -8472,7 +8588,7 @@ func (db *DB) updateCredentialsReadMergeSQLiteUnlocked(ctx context.Context, id i
 	defer tx.Rollback()
 
 	var currentRaw interface{}
-	if err := tx.QueryRowContext(ctx, `SELECT credentials FROM accounts WHERE id = $1`, id).Scan(&currentRaw); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT credentials FROM accounts WHERE id = $1 AND COALESCE(type,'') <> 'provider_api'`, id).Scan(&currentRaw); err != nil {
 		return err
 	}
 
@@ -8557,7 +8673,7 @@ func (db *DB) UpdateOpenAIResponsesAccount(ctx context.Context, id int64, name s
 	}
 	defer tx.Rollback()
 
-	selectQuery := `SELECT credentials FROM accounts WHERE id = $1 AND status <> 'deleted' AND COALESCE(error_message, '') <> 'deleted'`
+	selectQuery := `SELECT credentials FROM accounts WHERE id = $1 AND COALESCE(type,'') <> 'provider_api' AND status <> 'deleted' AND COALESCE(error_message, '') <> 'deleted'`
 	if !db.isSQLite() {
 		selectQuery += ` FOR UPDATE`
 	}
@@ -8637,7 +8753,7 @@ func (db *DB) updateOAuthAccountCredentials(ctx context.Context, id int64, crede
 	}
 	defer tx.Rollback()
 
-	selectQuery := `SELECT credentials FROM accounts WHERE id = $1 AND status <> 'deleted' AND COALESCE(error_message, '') <> 'deleted'`
+	selectQuery := `SELECT credentials FROM accounts WHERE id = $1 AND COALESCE(type,'') <> 'provider_api' AND status <> 'deleted' AND COALESCE(error_message, '') <> 'deleted'`
 	args := []interface{}{id}
 	if expected != nil {
 		selectQuery += ` AND platform = $2 AND type = $3 AND COALESCE(proxy_url,'') = $4 AND credential_generation = $5`

@@ -141,6 +141,9 @@ func (h *Handler) SetIntelligenceAccounts(c *gin.Context) {
 
 // CreateIntelligenceRuns validates selected accounts and queues explicit manual detector runs.
 func (h *Handler) CreateIntelligenceRuns(c *gin.Context) {
+	if h.rejectUnmeteredInference(c) {
+		return
+	}
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 16*1024)
 	var body struct {
 		AccountIDs []int64 `json:"account_ids"`

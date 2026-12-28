@@ -196,6 +196,18 @@ func noteUpstreamTurnState(ctx context.Context, state string) {
 }
 
 func doTracedUpstreamRequest(client *http.Client, req *http.Request, account *auth.Account, proxyURL string) (*http.Response, error) {
+	// Other legacy protocol adapters issue their own inference POSTs. Only
+	// already admitted user turns carry a demand. Discovery and polling do not.
+	if req.Method == http.MethodPost && account != nil && (req.Context().Value(quotaDemandKey{}) != nil || req.Context().Value(quotaModeKey{}) != nil) {
+		account.Mu().RLock()
+		wire := CaptureQuotaWireLocked(req.Context(), account)
+		account.Mu().RUnlock()
+		return wire.doHTTP(client, req, account, proxyURL, nil)
+	}
+	return doTracedHTTP(client, req, account, proxyURL)
+}
+
+func doTracedHTTP(client *http.Client, req *http.Request, account *auth.Account, proxyURL string) (*http.Response, error) {
 	record := beginUpstreamTrace(req.Context(), account, proxyURL, false)
 	req = withUpstreamPhaseTrace(req)
 	resp, err := doWithStreamIdleTimeout(client, req)

@@ -39,12 +39,22 @@ func (db *DB) GetSchedulerRoutingSettings(ctx context.Context) (string, map[stri
 func (db *DB) GetSchedulerRuntimeSettings(ctx context.Context) (*SystemSettings, error) {
 	var result SystemSettings
 	var raw string
-	err := db.conn.QueryRowContext(ctx, `SELECT COALESCE(scheduler_engine, ''), codex_plan_model_allowlists, codex_model_auto_sync_mode
-		FROM system_settings WHERE id = 1`).Scan(&result.SchedulerEngine, &raw, &result.CodexModelAutoSyncMode)
+	var policy string
+	var revision int64
+	err := db.conn.QueryRowContext(ctx, `SELECT COALESCE(scheduler_engine, ''), codex_plan_model_allowlists, codex_model_auto_sync_mode,
+        COALESCE(scheduler_mode,'round_robin'), COALESCE(max_concurrency,1), COALESCE(smart_pacing_enabled,FALSE), COALESCE(smart_pacing_min_concurrency,1),
+        COALESCE(smart_pacing_windows,'5h,7d'), COALESCE(ignore_usage_limit_status,FALSE),COALESCE(auto_pause_5h_threshold,0),COALESCE(auto_pause_7d_threshold,0),
+        COALESCE(auto_pause_5h_guard_band_percent,0),COALESCE(auto_pause_5h_guard_concurrency,1),(SELECT payload FROM quota_policy WHERE id=1),(SELECT version FROM quota_policy WHERE id=1)
+		FROM system_settings WHERE id = 1`).Scan(&result.SchedulerEngine, &raw, &result.CodexModelAutoSyncMode,
+		&result.SchedulerMode, &result.MaxConcurrency, &result.SmartPacingEnabled, &result.SmartPacingMinConcurrency, &result.SmartPacingWindows,
+		&result.IgnoreUsageLimitStatus, &result.AutoPause5hThreshold, &result.AutoPause7dThreshold, &result.AutoPause5hGuardBandPercent, &result.AutoPause5hGuardConcurrency, &policy, &revision)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
 	if err != nil {
+		return nil, err
+	}
+	if err := result.decodeQuotaPolicy(policy, revision); err != nil {
 		return nil, err
 	}
 	if err := json.Unmarshal([]byte(raw), &result.CodexPlanModelAllowlists); err != nil {

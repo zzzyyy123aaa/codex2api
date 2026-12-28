@@ -56,6 +56,10 @@ func sanitizeCodexAlphaSearchBody(rawBody []byte) []byte {
 // 端点只存在于 ChatGPT 后端，用一个可调度的 ChatGPT OAuth 账号的凭据实时转发，
 // 请求体与响应（含上游错误状态码）原样透传，不在本地解析或伪造搜索结果。
 func (h *Handler) CodexAlphaSearchHandler(c *gin.Context) {
+	if h.store.QuotaPaced() {
+		sendAPIKeyModelRequestQuotaError(c, QuotaAdmissionDenied("unsupported_transport"))
+		return
+	}
 	rawBody, err := io.ReadAll(io.LimitReader(c.Request.Body, codexAlphaSearchBodyLimit))
 	if err != nil {
 		api.SendError(c, api.NewAPIError(api.ErrCodeInvalidRequest, "Failed to read request body", api.ErrorTypeInvalidRequest))
@@ -132,6 +136,9 @@ type CodexAlphaSearchResponse struct {
 // 上游状态码与响应体原样带回（含 4xx/5xx），让 CLI 拿到真实的错误语义；
 // 仅传输层失败返回 error。
 func ForwardCodexAlphaSearch(ctx context.Context, account *auth.Account, proxyURL string, rawBody []byte, downstreamHeaders http.Header, deviceCfg *DeviceProfileConfig, apiKey string) (*CodexAlphaSearchResponse, error) {
+	if QuotaEnforced(ctx) {
+		return nil, QuotaAdmissionDenied("unsupported_transport")
+	}
 	if account == nil {
 		return nil, fmt.Errorf("account is nil")
 	}

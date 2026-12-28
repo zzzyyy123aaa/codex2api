@@ -119,6 +119,20 @@ func (a *Account) reserveDispatchCount(now time.Time) dispatchCountReservation {
 	}
 }
 
+// A paced selection checks the local count before taking a shared hold.
+// Reading the counter must not slide a fallback window or spend a dispatch.
+func (a *Account) dispatchCountExhausted(now time.Time) bool {
+	a.mu.RLock()
+	limit := normalizeDispatchCountLimit(a.DispatchCountLimit)
+	a.mu.RUnlock()
+	if limit == 0 {
+		return false
+	}
+	a.dispatchCountMu.Lock()
+	defer a.dispatchCountMu.Unlock()
+	return a.dispatchWindowUsed >= limit && now.Before(a.dispatchWindowResetAt)
+}
+
 func (a *Account) GetDispatchCountSnapshot() DispatchCountSnapshot {
 	if a == nil {
 		return DispatchCountSnapshot{}

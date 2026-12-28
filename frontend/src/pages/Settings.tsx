@@ -6,6 +6,8 @@ import { api, resetAdminAuthState, setAdminKey } from '../api'
 import { formatBeijingTime } from '../utils/time'
 import DisplayTimezoneSelect from '../components/DisplayTimezoneSelect'
 import PageHeader from '../components/PageHeader'
+import QuotaPolicyPanel from '../components/QuotaPolicyPanel'
+import { OwnerAccess } from '../components/QuotaAccounts'
 import CodexClientVersionsPanel from '../components/CodexClientVersionsPanel'
 import CodexPlanModelAllowlists from '../components/CodexPlanModelAllowlists'
 import BackgroundQuietHoursEditor from '../components/BackgroundQuietHoursEditor'
@@ -3265,13 +3267,26 @@ export default function Settings() {
 
   const commitSettingsForm = useCallback(
     (next: SystemSettings) => {
-      const normalized = normalizeLazySettingsForm(next)
+      // Ordinary saves can finish after a separately versioned policy PUT.
+      const current = settingsFormRef.current
+      const normalized = normalizeLazySettingsForm(
+        (current.quota_policy?.version ?? 0) > (next.quota_policy?.version ?? 0)
+          ? { ...next, quota_policy: current.quota_policy, scheduler_mode: current.scheduler_mode }
+          : next,
+      )
       settingsFormRef.current = normalized
       setSettingsForm(normalized)
       return normalized
     },
     [normalizeLazySettingsForm],
   )
+
+  function policySaved({ scheduler_mode, quota_policy }: import('../types').QuotaSettings) {
+    const current = settingsFormRef.current
+    if ((current.quota_policy?.version ?? 0) > quota_policy.version) return
+    commitSettingsForm({ ...current, scheduler_mode, quota_policy })
+    markPersisted({ scheduler_mode, quota_policy })
+  }
 
   const scheduleAutoSaveStatusReset = useCallback(() => {
     if (autoSaveStatusTimerRef.current) {
@@ -3598,6 +3613,9 @@ export default function Settings() {
     try {
       const adminSecretChanged = settingsForm.admin_auth_source !== 'env' && settingsForm.admin_secret !== loadedAdminSecret
       const payload: Partial<SystemSettings> = omitOutputGuardFields(buildWritableSettingsPayload(normalized))
+      // The policy pair has a separate compare-and-swap endpoint.
+      delete payload.quota_policy
+      if (settingsForm.quota_policy) delete payload.scheduler_mode
       // Prompt inspection and its rules are edited on their own page, never by a full-form snapshot.
       for (const key of Object.keys(payload)) {
         if (key.startsWith('prompt_filter_') || key.startsWith('prompt_request_recording_')) Reflect.deleteProperty(payload, key)
@@ -4385,6 +4403,8 @@ export default function Settings() {
           description={t('settings.description')}
           actions={
             <div className="flex flex-wrap items-center gap-2">
+              <QuotaPolicyPanel onSaved={policySaved} />
+              <OwnerAccess/>
               <SaveStatusPill autoSaveStatus={autoSaveStatus} dirtyCount={dirtyCount} />
               {renderSaveButton('h-8.5 shrink-0 rounded-xl')}
             </div>
@@ -7043,11 +7063,16 @@ export default function Settings() {
                       warning={settingsForm.scheduler_engine !== 'legacy' || settingsForm.scheduler_mode === 'reset_5h_first' ? undefined : t('settings.schedulerModeRequiresFast')}
                       className={cn(settingsForm.scheduler_engine === 'legacy' && settingsForm.scheduler_mode !== 'reset_5h_first' && 'opacity-60')}
                     >
-                      <SegmentedPillGroup
+                      {settingsForm.quota_policy?.version ? (
+                        <div className="flex flex-wrap items-center gap-2">
+                          <code>{settingsForm.scheduler_mode} · v{settingsForm.quota_policy.version}</code>
+                          <QuotaPolicyPanel onSaved={policySaved} />
+                        </div>
+                      ) : <SegmentedPillGroup
                         value={settingsForm.scheduler_mode}
                         onChange={(value) => autoSaveStringField('scheduler_mode', value)}
                         options={schedulerModeOptions}
-                      />
+                      />}
                     </SettingField>
                   </div>
 

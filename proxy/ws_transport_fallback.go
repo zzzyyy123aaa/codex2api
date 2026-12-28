@@ -310,6 +310,9 @@ func (t *wsTransportTurn) failure(ctx context.Context, err error, visible bool, 
 }
 
 func (t *wsTransportTurn) stream(ctx context.Context, outcome streamOutcome, terminal bool, payload []byte, readErr, writeErr error, visible bool) string {
+	if QuotaEnforced(ctx) {
+		return ""
+	}
 	if t == nil || !t.active || ctx.Err() != nil || writeErr != nil || outcome.terminalLocal || len(payload) != 0 {
 		return ""
 	}

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/codex2api/auth"
+	"github.com/codex2api/database"
 	"github.com/tidwall/gjson"
 )
 
@@ -67,17 +68,21 @@ func codexUsageFramePersistInterval() time.Duration {
 // adds no upstream requests or request headers. Observation queue overflow can
 // request the existing authoritative probe to recover dropped partial frames.
 func ApplyCodexUsageEventFrame(store *auth.Store, account *auth.Account, eventType string, frame gjson.Result, observedAt time.Time) {
+	ApplyCodexUsageEventFrameForRef(store, account, eventType, frame, observedAt, database.QuotaRef{})
+}
+
+func ApplyCodexUsageEventFrameForRef(store *auth.Store, account *auth.Account, eventType string, frame gjson.Result, observedAt time.Time, ref database.QuotaRef) {
 	// Relay accounts can pass through their backend's quota frames. Those
 	// describe the relay's own upstream account, not this account's Codex
 	// windows, so they must not drive local usage or cooldowns.
-	if account == nil || account.IsRelayStyle() || !codexUsageFrameIngestEnabled.Load() {
+	if account == nil || account.IsRelayStyle() || !codexUsageFrameIngestEnabled.Load() || staleQuotaFeedback(store, account, ref) {
 		return
 	}
 	switch strings.ToLower(strings.TrimSpace(eventType)) {
 	case codexRateLimitsFrameType:
-		applyCodexRateLimitsFrame(store, account, frame, observedAt)
+		applyCodexRateLimitsFrame(store, account, frame, observedAt, ref)
 	case codexResponseMetadataFrameType, responseMetadataFrameType:
-		applyCodexResponseMetadataFrame(store, account, frame, observedAt)
+		applyCodexResponseMetadataFrame(store, account, frame, observedAt, ref)
 	}
 }
 
@@ -85,12 +90,12 @@ func ApplyCodexUsageEventFrame(store *auth.Store, account *auth.Account, eventTy
 // synthetic headers the HTTP transport exposes. Only the default "codex" limit
 // is applied to the account's 5h/7d snapshots; metered limits (for example a
 // Spark or reserve bucket) must not overwrite the main windows.
-func applyCodexRateLimitsFrame(store *auth.Store, account *auth.Account, frame gjson.Result, observedAt time.Time) {
+func applyCodexRateLimitsFrame(store *auth.Store, account *auth.Account, frame gjson.Result, observedAt time.Time, ref database.QuotaRef) {
 	headers := codexRateLimitsHeaders(frame, observedAt)
 	if len(headers) == 0 {
 		return
 	}
-	applyCodexUsageHeaders(store, account, headers, observedAt, codexRateLimitsFrameType)
+	applyCodexUsageHeaders(store, account, headers, observedAt, codexRateLimitsFrameType, ref)
 }
 
 func codexRateLimitsHeaders(frame gjson.Result, observedAt time.Time) http.Header {
@@ -141,12 +146,12 @@ func codexFrameText(value string, maxLen int) (string, bool) {
 // data (x-codex-turn-state) and model catalog hints (x-models-etag); only the
 // explicit quota-header allowlist below is copied, so routing or model metadata
 // never reaches the usage sync or its persistence path.
-func applyCodexResponseMetadataFrame(store *auth.Store, account *auth.Account, frame gjson.Result, observedAt time.Time) {
+func applyCodexResponseMetadataFrame(store *auth.Store, account *auth.Account, frame gjson.Result, observedAt time.Time, ref database.QuotaRef) {
 	headers := codexResponseMetadataHeaders(frame, observedAt)
 	if len(headers) == 0 {
 		return
 	}
-	applyCodexUsageHeaders(store, account, headers, observedAt, codexResponseMetadataFrameType)
+	applyCodexUsageHeaders(store, account, headers, observedAt, codexResponseMetadataFrameType, ref)
 }
 
 func codexResponseMetadataHeaders(frame gjson.Result, observedAt time.Time) http.Header {
@@ -233,7 +238,7 @@ func isCodexUsageFrameHeader(name string) bool {
 	return false
 }
 
-func applyCodexUsageHeaders(store *auth.Store, account *auth.Account, headers http.Header, observedAt time.Time, kind string) {
+func applyCodexUsageHeaders(store *auth.Store, account *auth.Account, headers http.Header, observedAt time.Time, kind string, ref database.QuotaRef) {
 	if len(headers) == 0 {
 		return
 	}
@@ -245,6 +250,9 @@ func applyCodexUsageHeaders(store *auth.Store, account *auth.Account, headers ht
 	// response headers). Preserve the last workspace hard stop instead of
 	// clearing it; only WHAM or an explicit metadata header may clear it.
 	resp := &http.Response{Header: headers}
+	if ref.Source == "" && store.QuotaObserver() != nil {
+		ref = auth.QuotaAccountRef(account)
+	}
 	// A per-turn frame may omit one window; never let it erase a valid snapshot.
 	// WHAM probes remain the authority for window presence/absence. The persist
 	// decision runs inside ApplyUsageObservation so a stale/out-of-order frame
@@ -254,6 +262,8 @@ func applyCodexUsageHeaders(store *auth.Store, account *auth.Account, headers ht
 			return
 		}
 		result := syncCodexUsageState(store, account, resp, observedAt, codexUsageSyncOptions{
+			quotaSource:            kind,
+			quotaRef:               ref,
 			persistUsageSnapshot:   true,
 			clearAbsent5h:          false,
 			asyncPersist:           true,
@@ -392,5 +402,5 @@ func ApplyCodexIdleUsageFrame(store *auth.Store, account *auth.Account, eventTyp
 	if len(headers) == 0 {
 		return
 	}
-	applyCodexUsageHeaders(store, account, headers, observedAt, normalizedType)
+	applyCodexUsageHeaders(store, account, headers, observedAt, normalizedType, database.QuotaRef{})
 }

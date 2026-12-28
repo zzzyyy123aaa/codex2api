@@ -39,6 +39,7 @@ func (m *Manager) createConnection(ctx context.Context, input connectionDialRequ
 	}
 	logCompressionNegotiation(resp, input.account.ID())
 	wc = m.wrapDialedConnection(dialedConnection{conn: conn, response: resp, session: session, poolKey: poolKey, request: input})
+	wc.quotaRef = proxy.QuotaHandshakeRef(ctx)
 	wc.upstreamClientIdentity = proxy.ScopeRecoveredWSPoolKey(ctx, wc.upstreamClientIdentity)
 	input.capacity.attach(wc)
 	select {

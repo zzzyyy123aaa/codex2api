@@ -75,6 +75,9 @@ func schedulerQuotaExhaustion(err error) (retryAfterSeconds int, reason string, 
 }
 
 func schedulerSelectionAPIError(err error) *api.APIError {
+	if q := apiKeyModelRequestError(err); q != nil {
+		return q.apiErr
+	}
 	switch {
 	case errors.Is(err, auth.ErrQuotaExhausted):
 		_, reason, _ := schedulerQuotaExhaustion(err)
@@ -158,6 +161,12 @@ func writeSchedulerQuotaExhaustedErrorForProtocol(c *gin.Context, retryAfterSeco
 // Queue overload and selection timeout are local retryable capacity errors.
 // Neither should start another quota scan or overwrite committed SSE.
 func writeSchedulerQueueError(c *gin.Context, err error, protocol continuousRetryHTTPProtocol) bool {
+	if c != nil && c.Request != nil {
+		demandSelectionError(c.Request.Context(), err)
+	}
+	if IsQuotaAdmissionError(err) {
+		return sendAPIKeyModelRequestQuotaError(c, err)
+	}
 	apiErr := schedulerSelectionAPIError(err)
 	if apiErr == nil {
 		return false

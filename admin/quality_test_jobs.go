@@ -23,6 +23,9 @@ func (h *Handler) StartQualityTests(ctx context.Context) { h.qualityTestContext 
 func (h *Handler) WaitQualityTests()                     { h.qualityTestWG.Wait() }
 
 func (h *Handler) CreateQualityTestJob(c *gin.Context) {
+	if h.rejectUnmeteredInference(c) {
+		return
+	}
 	if h.db == nil || (h.qualityTestContext != nil && h.qualityTestContext.Err() != nil) {
 		writeError(c, http.StatusServiceUnavailable, "检测任务服务不可用")
 		return

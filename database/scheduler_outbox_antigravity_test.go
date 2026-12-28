@@ -27,22 +27,22 @@ func TestSchedulerOutbox_TriggersOnQuotaAndEpochChange(t *testing.T) {
 			ctx := context.Background()
 
 			insert := func(name, creds string) int64 {
-				res, err := db.conn.ExecContext(ctx,
-					`INSERT INTO accounts (name, platform, type, credentials, status, enabled, locked, credential_generation) VALUES (?, 'antigravity', 'oauth', ?, 'active', 1, 0, 1)`,
-					name, creds)
-				if err != nil {
+				t.Helper()
+				var id int64
+				if err := db.conn.QueryRowContext(ctx,
+					`INSERT INTO accounts (name, platform, type, credentials, status, enabled, locked, credential_generation)
+					 VALUES ($1, 'antigravity', 'oauth', $2, 'active', TRUE, FALSE, 1) RETURNING id`,
+					name, creds).Scan(&id); err != nil {
 					t.Fatalf("insert account failed: %v", err)
-				}
-				id, lastIDErr := res.LastInsertId()
-				if lastIDErr != nil {
-					if scanErr := db.conn.QueryRowContext(ctx, `SELECT id FROM accounts WHERE name = ?`, name).Scan(&id); scanErr != nil {
-						t.Fatalf("resolve id failed: %v", scanErr)
-					}
 				}
 				return id
 			}
-			// 基线必须在场景开始前取：账号 INSERT 自身会产生 created 事件，
-			// 同一账号的后续事件按 id 递增覆盖 map，因此最终值即最后一次事件类型。
+			// PostgreSQL 触发器写 lower(TG_OP)，SQLite 写过去式。只检查
+			// INSERT 之后的事件，不能把建号通知误当作调度状态更新。
+			wantUpdate := "updated"
+			if driver == "postgres" {
+				wantUpdate = "update"
+			}
 			baseline := func() int64 {
 				watermark, err := db.SchedulerOutboxHighWatermark(ctx)
 				if err != nil {
@@ -65,34 +65,34 @@ func TestSchedulerOutbox_TriggersOnQuotaAndEpochChange(t *testing.T) {
 			}
 
 			// 场景 1：仅 antigravity_quota 变化。
-			base1 := baseline()
 			quotaID := insert("ag-quota", `{"upstream_type":"antigravity","antigravity_quota":"{}","antigravity_quota_epoch":1}`)
-			if _, err := db.conn.ExecContext(ctx, `UPDATE accounts SET credentials = ? WHERE id = ?`,
+			base1 := baseline()
+			if _, err := db.conn.ExecContext(ctx, `UPDATE accounts SET credentials = $1 WHERE id = $2`,
 				`{"upstream_type":"antigravity","antigravity_quota":"{\"schema_version\":2}","antigravity_quota_epoch":1}`, quotaID); err != nil {
 				t.Fatalf("update quota failed: %v", err)
 			}
-			if ev := accountEventsAfter(base1); ev[quotaID] != "updated" {
+			if ev := accountEventsAfter(base1); ev[quotaID] != wantUpdate {
 				t.Fatalf("expected outbox event on antigravity_quota change, got %v", ev)
 			}
 
 			// 场景 2：仅 credential_generation 变化而 token 未变（验证 AFTER UPDATE OF 列清单）。
-			base2 := baseline()
 			genID := insert("ag-gen", `{"upstream_type":"antigravity","antigravity_quota":"{}","antigravity_quota_epoch":1}`)
-			if _, err := db.conn.ExecContext(ctx, `UPDATE accounts SET credential_generation = credential_generation + 1 WHERE id = ?`, genID); err != nil {
+			base2 := baseline()
+			if _, err := db.conn.ExecContext(ctx, `UPDATE accounts SET credential_generation = credential_generation + 1 WHERE id = $1`, genID); err != nil {
 				t.Fatalf("bump generation failed: %v", err)
 			}
-			if ev := accountEventsAfter(base2); ev[genID] != "updated" {
+			if ev := accountEventsAfter(base2); ev[genID] != wantUpdate {
 				t.Fatalf("expected outbox event on credential_generation change, got %v", ev)
 			}
 
 			// 场景 3：仅 quota_epoch 变化而 quota 内容等价重写（clear 场景）。
-			base3 := baseline()
 			epochID := insert("ag-epoch", `{"upstream_type":"antigravity","antigravity_quota":"{}","antigravity_quota_epoch":1}`)
-			if _, err := db.conn.ExecContext(ctx, `UPDATE accounts SET credentials = ? WHERE id = ?`,
+			base3 := baseline()
+			if _, err := db.conn.ExecContext(ctx, `UPDATE accounts SET credentials = $1 WHERE id = $2`,
 				`{"upstream_type":"antigravity","antigravity_quota":"{}","antigravity_quota_epoch":2}`, epochID); err != nil {
 				t.Fatalf("bump epoch failed: %v", err)
 			}
-			if ev := accountEventsAfter(base3); ev[epochID] != "updated" {
+			if ev := accountEventsAfter(base3); ev[epochID] != wantUpdate {
 				t.Fatalf("expected outbox event on antigravity_quota_epoch change, got %v", ev)
 			}
 		})

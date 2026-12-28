@@ -412,6 +412,9 @@ func (h *Handler) refreshStaleGrokControlPlane(ctx context.Context, accounts []*
 
 // runGrokStatusProbe performs only the optional generation connectivity check.
 func (h *Handler) runGrokStatusProbe(ctx context.Context) {
+	if h.adminInferenceBlocked() {
+		return
+	}
 	accounts := h.store.EnabledGrokAccounts()
 	if len(accounts) == 0 {
 		return

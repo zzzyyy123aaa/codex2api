@@ -6,6 +6,7 @@ import type { AccountLiveStateResponse } from '../types'
 // list reload. Missing keys mean "older backend: keep the list value"; an
 // explicit null means "the window is no longer valid: clear it".
 export type AccountLiveMergeable = {
+  quota?: import('../types').QuotaAccountLive
   id: number
   active_requests?: number
   occupied_requests?: number
@@ -34,11 +35,21 @@ export type AccountLiveMergeable = {
 export function mergeAccountLiveState<T extends AccountLiveMergeable>(
   current: T[],
   response: AccountLiveStateResponse,
+  quotaRequested = false,
 ): T[] {
   let changed = false
   const next = current.map((account) => {
     const live = response.accounts[String(account.id)]
-    if (!live) return account
+    if (!live) {
+      if (!quotaRequested || !account.quota) return account
+      changed = true
+      return { ...account, quota: undefined }
+    }
+    if (live.quota && (!Number.isSafeInteger(live.quota.version) || live.quota.version < 0 ||
+      !Number.isFinite(Date.parse(live.quota.as_of)))) return account
+    if (live.quota && account.quota &&
+      (live.quota.version < account.quota.version ||
+        live.quota.version === account.quota.version && Date.parse(live.quota.as_of) <= Date.parse(account.quota.as_of))) return account
 
     const activeRequests = live.active_requests ?? 0
     const occupiedRequests = live.occupied_requests ?? activeRequests
@@ -77,6 +88,7 @@ export function mergeAccountLiveState<T extends AccountLiveMergeable>(
     // Existing plan/credit badges use the list API's field names and null
     // semantics. A hidden balance must clear an older visible value.
     const details = {
+      ...(live.quota || quotaRequested ? {quota: live.quota} : {}),
       quota_pause_window: live.quota_pause_window === undefined ? account.quota_pause_window : live.quota_pause_window,
       plan_type: live.plan_type === undefined ? account.plan_type : live.plan_type,
       credits_valid: live.credits_valid === undefined ? account.credits_valid : live.credits_valid,

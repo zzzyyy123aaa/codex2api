@@ -32,7 +32,7 @@ type responsesWSInterruptState struct {
 	requested    bool
 	acknowledged bool
 	binding      uint64
-	send         func([]byte) error
+	send         func([]byte, func() error) error
 	steering     responsesWSSteering
 }
 
@@ -54,11 +54,16 @@ func (r *responsesWSInterruptRegistry) begin(ctx context.Context, streamID strin
 func (r *responsesWSInterruptRegistry) finish(state *responsesWSInterruptState) {
 	delete(r.active, state)
 	state.mu.Lock()
-	defer state.mu.Unlock()
 	state.finished, state.send = true, nil
+	pending, active := state.steering.pending, state.steering.active
 	state.steering.clear()
+	state.steering.active = nil
 	state.steering.target = nil
-	if state.responseID == "" {
+	hasResponse := state.responseID != ""
+	state.mu.Unlock()
+	pending.Interrupted()
+	active.Interrupted()
+	if !hasResponse {
 		return
 	}
 	r.recent = append(r.recent, state)
@@ -149,6 +154,24 @@ func validateResponsesWSEnvelopeFields(root gjson.Result) *api.APIError {
 
 // RegisterResponsesWSInterrupt 仅绑定当前上游租约，不允许中断触发重连或请求重放。
 func RegisterResponsesWSInterrupt(ctx context.Context, send func([]byte) error) func() {
+	return RegisterResponsesWSInterruptWriter(ctx, func(frame []byte, gate func() error) error {
+		// A legacy writer has no locked, lease-aware boundary. It cannot
+		// safely launch a new inference under enforced admission.
+		if gate != nil {
+			if QuotaEnforced(ctx) {
+				return QuotaAdmissionDenied("permit_expired")
+			}
+			if err := gate(); err != nil {
+				return err
+			}
+		}
+		return send(frame)
+	})
+}
+
+// RegisterResponsesWSInterruptWriter binds a turn's immutable handshake and
+// final write gate. Only steer carries a gate; cancellation is a control frame.
+func RegisterResponsesWSInterruptWriter(ctx context.Context, send func([]byte, func() error) error) func() {
 	state := responsesWSInterruptFromContext(ctx)
 	if state == nil {
 		return func() {}
@@ -157,11 +180,15 @@ func RegisterResponsesWSInterrupt(ctx context.Context, send func([]byte) error) 
 	state.binding++
 	binding := state.binding
 	state.send = send
+	state.steering.handshake = QuotaHandshakeRef(ctx)
+	state.steering.ownerDone = ctx.Done()
+	state.steering.enforced = QuotaEnforced(ctx)
 	state.mu.Unlock()
 	return func() {
 		state.mu.Lock()
 		if state.binding == binding {
 			state.send = nil
+			state.steering.ownerDone = nil
 		}
 		state.mu.Unlock()
 	}
@@ -206,6 +233,12 @@ func (state *responsesWSInterruptState) matches(responseID, streamID string) boo
 func (state *responsesWSInterruptState) interrupt(conn *websocket.Conn, raw []byte) error {
 	state.mu.Lock()
 	defer state.mu.Unlock()
+	// A steered response can replace the parent between the lookup in
+	// registry.handle and this lock. Do not tag the successor as interrupted
+	// or wait on its lease for an acknowledgement addressed to its parent.
+	if id := gjson.GetBytes(raw, "response_id").String(); id != state.responseID {
+		return writeResponsesWSInterruptAck(conn, responsesWSInterruptAck{streamID: state.streamID, responseID: id, code: "response_not_found"})
+	}
 	if state.requested {
 		return nil
 	}
@@ -224,7 +257,7 @@ func (state *responsesWSInterruptState) interrupt(conn *websocket.Conn, raw []by
 		payload, err = sjson.SetBytes(payload, "type", "response.interrupt")
 	}
 	if err == nil {
-		err = state.send(payload)
+		err = state.send(payload, nil)
 	}
 	if errors.Is(err, ErrResponsesWSInterruptFinished) {
 		return state.acknowledgeFinishedLocked(conn)

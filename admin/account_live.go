@@ -1,6 +1,8 @@
 package admin
 
 import (
+	"context"
+	"github.com/codex2api/auth"
 	"net/http"
 	"time"
 
@@ -8,6 +10,7 @@ import (
 )
 
 type accountLiveItem struct {
+	Quota *quotaLiveView `json:"quota,omitempty"`
 	// A nil embedded projection omits Codex credit fields for other planes.
 	*AccountLiveCredits
 	ActiveRequests   int64 `json:"active_requests"`
@@ -68,10 +71,20 @@ func (h *Handler) GetAccountLiveState(c *gin.Context) {
 	}
 
 	live := make(map[int64]accountLiveItem, len(ids))
+	var snaps map[int64]auth.AccountLiveUsageSnapshot
+	var accounts map[int64]*auth.Account
+	if h.db != nil && c.Query("quota") == "1" {
+		snaps = make(map[int64]auth.AccountLiveUsageSnapshot, len(ids))
+		accounts = make(map[int64]*auth.Account, len(ids))
+		c.Header("Cache-Control", "no-store")
+	}
 	for _, id := range ids {
 		account := h.store.FindByID(id)
 		if account == nil {
 			continue
+		}
+		if accounts != nil {
+			accounts[id] = account
 		}
 		item := accountLiveItem{
 			ActiveRequests:           account.GetActiveRequests(),
@@ -82,7 +95,10 @@ func (h *Handler) GetAccountLiveState(c *gin.Context) {
 		// Antigravity rows use a persisted quota snapshot; runtimeStatusLocked
 		// does not model their display status, so leave the row's fields alone.
 		if !account.IsAntigravityAPI() {
-			usage := account.GetAccountLiveUsageSnapshot()
+			usage := account.LiveUsageSnapshotWithQuota(snaps != nil)
+			if snaps != nil {
+				snaps[id] = usage
+			}
 			item.PlanType = &usage.PlanType
 			item.AccountLiveCredits = &AccountLiveCredits{Valid: usage.CreditsValid}
 			if usage.CreditsValid {
@@ -117,6 +133,17 @@ func (h *Handler) GetAccountLiveState(c *gin.Context) {
 			}
 		}
 		live[id] = item
+	}
+	if snaps != nil {
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
+		defer cancel()
+		payload, err := h.readQuotaPage(ctx, live, snaps, accounts)
+		if err != nil {
+			writeError(c, http.StatusServiceUnavailable, "quota_read_unavailable")
+			return
+		}
+		c.Data(http.StatusOK, "application/json; charset=utf-8", payload)
+		return
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"accounts":                    live,

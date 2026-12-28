@@ -49,6 +49,9 @@ func (h *Handler) intelligenceTick(ctx context.Context) error {
 	if _, err := h.db.ExpireIntelligenceCheckLeases(opCtx, time.Now()); err != nil {
 		return err
 	}
+	if h.adminInferenceBlocked() {
+		return nil
+	}
 	hold := func(id int64, model string) (time.Time, bool) {
 		return h.intelligenceQuotaHold(h.store.FindByID(id), model)
 	}

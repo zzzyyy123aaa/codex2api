@@ -158,6 +158,7 @@ func NormalizeTestContent(content string) string {
 
 // Account 运行时账号状态
 type Account struct {
+	codexRejected             database.CodexBearer
 	daybreak                  database.DaybreakSnapshot
 	codexPlanModels           *codexPlanModelPolicy
 	codexLiteSupport          map[string]bool
@@ -395,17 +396,18 @@ type Account struct {
 	// subscriptionSyncInFlight 标记异步权威订阅同步在途，避免同一账号并发发起。
 	subscriptionSyncInFlight bool
 
-	usageProbeInFlight          bool
-	recoveryProbeInFlight       bool
-	lastAuthVerifyAt            time.Time // WS 上游异常关闭后触发的鉴权验证探针节流时间戳
-	AutoPause5hThreshold        float64   // 0..1, 0 = disabled
-	AutoPause7dThreshold        float64   // 0..1, 0 = disabled
-	AutoPause5hDisabled         bool
-	AutoPause7dDisabled         bool
-	effectiveAutoPause5h        float64 // resolved: account > group > global
-	effectiveAutoPause7d        float64
-	autoPause5hGuardBandPercent float64 // percentage points, 0 = disabled
-	autoPause5hGuardConcurrency int     // 0 = disabled; otherwise guard-band concurrency cap
+	usageProbeInFlight                   bool
+	recoveryProbeInFlight                bool
+	lastAuthVerifyAt                     time.Time // WS 上游异常关闭后触发的鉴权验证探针节流时间戳
+	AutoPause5hThreshold                 float64   // 0..1, 0 = disabled
+	AutoPause7dThreshold                 float64   // 0..1, 0 = disabled
+	AutoPause5hDisabled                  bool
+	AutoPause7dDisabled                  bool
+	effectiveAutoPause5h                 float64 // resolved: account > group > global
+	threshold5hSource, threshold7dSource string
+	effectiveAutoPause7d                 float64
+	autoPause5hGuardBandPercent          float64 // percentage points, 0 = disabled
+	autoPause5hGuardConcurrency          int     // 0 = disabled; otherwise guard-band concurrency cap
 	// 智能配速（issue #312）：按剩余配额/剩余时间把用量匀速摊到窗口重置，
 	// 燃烧过快时按可持续速率缩放并发。参数由 Store 全局设置快照而来。
 	smartPacingEnabled        bool
@@ -1751,11 +1753,15 @@ func quotaAutoPausedByWindow(usage float64, valid bool, resetAt time.Time, thres
 }
 
 func (a *Account) quotaAutoPause5hGuardConcurrencyLimitLocked(limit int64, now time.Time) int64 {
-	if limit <= 1 || a.AutoPause5hDisabled || a.effectiveAutoPause5h <= 0 || !a.UsagePercent5hValid || a.autoPause5hGuardBandPercent <= 0 || a.autoPause5hGuardConcurrency <= 0 {
-		return limit
-	}
 	// 积分顶替时自动暂停不生效（见 quotaAutoPausedLocked），护栏带也随之让位。
 	if a.creditSkipsUsageWindowLocked() {
+		return limit
+	}
+	return a.rawAutoPause5hGuardLocked(limit, now)
+}
+
+func (a *Account) rawAutoPause5hGuardLocked(limit int64, now time.Time) int64 {
+	if limit <= 1 || a.AutoPause5hDisabled || a.effectiveAutoPause5h <= 0 || !a.UsagePercent5hValid || a.autoPause5hGuardBandPercent <= 0 || a.autoPause5hGuardConcurrency <= 0 {
 		return limit
 	}
 	if !a.Reset5hAt.IsZero() && !now.Before(a.Reset5hAt) {
@@ -1846,6 +1852,10 @@ func (a *Account) quotaAutoPauseWindowLocked(now time.Time) string {
 	if a.creditSkipsUsageWindowLocked() {
 		return ""
 	}
+	return a.rawQuotaAutoPauseWindowLocked(now)
+}
+
+func (a *Account) rawQuotaAutoPauseWindowLocked(now time.Time) string {
 	if quotaAutoPausedByWindow(a.UsagePercent7d, a.UsagePercent7dValid, a.Reset7dAt, a.effectiveAutoPause7d, a.AutoPause7dDisabled, now) {
 		return "7d"
 	}
@@ -1863,8 +1873,14 @@ func (a *Account) GetQuotaAutoPauseWindow() string {
 }
 
 func (a *Account) recomputeEffectiveAutoPause(s *Store) {
-	a.effectiveAutoPause5h = resolveEffectiveThreshold(a.AutoPause5hThreshold, a.GroupIDs, s, true)
-	a.effectiveAutoPause7d = resolveEffectiveThreshold(a.AutoPause7dThreshold, a.GroupIDs, s, false)
+	a.effectiveAutoPause5h, a.threshold5hSource = thresholdWithSource(a.AutoPause5hThreshold, a.GroupIDs, s, true)
+	a.effectiveAutoPause7d, a.threshold7dSource = thresholdWithSource(a.AutoPause7dThreshold, a.GroupIDs, s, false)
+	if a.AutoPause5hDisabled {
+		a.threshold5hSource = "disabled"
+	}
+	if a.AutoPause7dDisabled {
+		a.threshold7dSource = "disabled"
+	}
 	if s != nil {
 		a.autoPause5hGuardBandPercent = s.GetAutoPause5hGuardBandPercent()
 		a.autoPause5hGuardConcurrency = s.GetAutoPause5hGuardConcurrency()
@@ -1882,11 +1898,16 @@ func (a *Account) recomputeEffectiveAutoPause(s *Store) {
 }
 
 func resolveEffectiveThreshold(accountThreshold float64, groupIDs []int64, s *Store, is5h bool) float64 {
+	t, _ := thresholdWithSource(accountThreshold, groupIDs, s, is5h)
+	return t
+}
+
+func thresholdWithSource(accountThreshold float64, groupIDs []int64, s *Store, is5h bool) (float64, string) {
 	if accountThreshold > 0 {
-		return accountThreshold
+		return accountThreshold, "account"
 	}
 	if s == nil {
-		return 0
+		return 0, "none"
 	}
 	var best float64
 	for _, gid := range groupIDs {
@@ -1902,12 +1923,12 @@ func resolveEffectiveThreshold(accountThreshold float64, groupIDs []int64, s *St
 		}
 	}
 	if best > 0 {
-		return best
+		return best, "group"
 	}
 	if is5h {
-		return s.GetGlobalAutoPause5hThreshold()
+		return s.GetGlobalAutoPause5hThreshold(), "global"
 	}
-	return s.GetGlobalAutoPause7dThreshold()
+	return s.GetGlobalAutoPause7dThreshold(), "global"
 }
 
 func (a *Account) recomputeEffectiveGroupBaseConcurrency(s *Store) {
@@ -2789,26 +2810,29 @@ func (a *Account) MarkUsageFrameObserved(kind string, at time.Time) {
 // It intentionally avoids GetSchedulerDebugSnapshot and other recomputing
 // getters, which are too expensive for a one-second cadence over a large page.
 type AccountLiveUsageSnapshot struct {
-	CooldownUntil          time.Time
-	Window7dSeconds        int64
-	UsagePercentSpark      float64
-	UsagePercentSparkValid bool
-	ResetSparkAt           time.Time
-	UsageUpdatedAtSpark    time.Time
-	QuotaPauseWindow       string
-	Status                 string
-	UsingCredits           bool
-	PlanType               string
-	CreditsValid           bool
-	Credits                CreditBalanceSnapshot
-	UsagePercent5h         float64
-	UsagePercent5hValid    bool
-	Reset5hAt              time.Time
-	UsageUpdatedAt5h       time.Time
-	UsagePercent7d         float64
-	UsagePercent7dValid    bool
-	Reset7dAt              time.Time
-	UsageUpdatedAt         time.Time
+	QuotaRef                             database.QuotaRef
+	Threshold5h, Threshold7d             float64
+	Threshold5hSource, Threshold7dSource string
+	CooldownUntil                        time.Time
+	Window7dSeconds                      int64
+	UsagePercentSpark                    float64
+	UsagePercentSparkValid               bool
+	ResetSparkAt                         time.Time
+	UsageUpdatedAtSpark                  time.Time
+	QuotaPauseWindow                     string
+	Status                               string
+	UsingCredits                         bool
+	PlanType                             string
+	CreditsValid                         bool
+	Credits                              CreditBalanceSnapshot
+	UsagePercent5h                       float64
+	UsagePercent5hValid                  bool
+	Reset5hAt                            time.Time
+	UsageUpdatedAt5h                     time.Time
+	UsagePercent7d                       float64
+	UsagePercent7dValid                  bool
+	Reset7dAt                            time.Time
+	UsageUpdatedAt                       time.Time
 	// UsageFrameLastAt/Kind record the last WS quota frame ingested for this
 	// account, as opposed to snapshots that only advance on WHAM probes.
 	UsageFrameLastAt   time.Time
@@ -2818,13 +2842,25 @@ type AccountLiveUsageSnapshot struct {
 // GetAccountLiveUsageSnapshot returns the runtime usage/status projection used
 // by the account list's live poll.
 func (a *Account) GetAccountLiveUsageSnapshot() AccountLiveUsageSnapshot {
+	return a.LiveUsageSnapshotWithQuota(false)
+}
+
+// LiveUsageSnapshotWithQuota avoids identity hashing on legacy polls.
+func (a *Account) LiveUsageSnapshotWithQuota(includeQuota bool) AccountLiveUsageSnapshot {
 	if a == nil {
 		return AccountLiveUsageSnapshot{}
 	}
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	now := time.Now()
+	var ref database.QuotaRef
+	if includeQuota {
+		ref = QuotaAccountRefLocked(a)
+	}
 	return AccountLiveUsageSnapshot{
+		QuotaRef:    ref,
+		Threshold5h: a.effectiveAutoPause5h, Threshold7d: a.effectiveAutoPause7d,
+		Threshold5hSource: a.threshold5hSource, Threshold7dSource: a.threshold7dSource,
 		CooldownUntil:          a.CooldownUtil,
 		Window7dSeconds:        a.Window7dSeconds,
 		UsagePercentSpark:      a.UsagePercentSpark,
@@ -4043,6 +4079,17 @@ func (a *Account) GetLastUsedAt() time.Time {
 
 // Store 多账号管理器（数据库 + Token 缓存）
 type Store struct {
+	quotaSelection                     atomic.Pointer[QuotaSelection]
+	quotaPlanning                      atomic.Pointer[quotaPlanning]
+	quotaSyncStarted                   atomic.Bool
+	quotaPolicyMu                      sync.Mutex
+	quotaInstanceID                    string
+	quotaPlanningStopped               atomic.Bool
+	quotaPacer                         quotaPacer
+	quotaDecisions                     quotaDecisionLog
+	quotaObserver                      atomic.Pointer[QuotaObserver]
+	providerPreview                    bool
+	codexHTTP                          codexHTTPRefresh
 	proxyAuditLabels                   map[string]ProxyAuditLabel
 	mu                                 sync.RWMutex
 	accountMutationMu                  sync.Mutex // serializes account-set and scheduler mutations without nesting their locks
@@ -4202,7 +4249,8 @@ type Store struct {
 	codexModelAutoSyncMode        atomic.Value // string, off/free/all
 	payloadRules                  atomic.Value // Payload 请求体重写规则 JSON 字符串
 	reasoningEffortModels         atomic.Value // 带思考强度的模型别名 JSON 数组
-	schedulerMode                 atomic.Value // string: "round_robin" / "remaining_quota" / "fill_first" / "reset_5h_first"
+	schedulerModeMu               sync.Mutex
+	schedulerMode                 atomic.Pointer[schedulerModeSnapshot]
 	affinityMode                  atomic.Value // string: "bounded" / "off" / "strict"
 	affinitySpreadEnabled         atomic.Bool  // 新亲和键按 HRW 哈希散列选号(issue #484)
 	claudeFingerprintDefault      atomic.Value // string: Claude 指纹模式全局默认（preserve/force;空=preserve）
@@ -4228,7 +4276,7 @@ type Store struct {
 	sessionSlotBufferEnabled      atomic.Bool
 	sessionSlotBufferNS           atomic.Int64
 	sessionSlotSequence           uint64
-	sessionSlotReservations       map[int64]map[string][]uint64
+	sessionSlotReservations       map[*Account]map[string][]uint64
 
 	globalAutoPause5hThreshold    float64  // protected by mu
 	globalAutoPause7dThreshold    float64  // protected by mu
@@ -4889,6 +4937,8 @@ func NewStore(db *database.DB, tc cache.TokenCache, settings *database.SystemSet
 	}
 	backgroundCtx, backgroundCancel := context.WithCancel(context.Background())
 	s := &Store{
+		providerPreview:            strings.EqualFold(strings.TrimSpace(os.Getenv("CODEX_PROVIDER_ROUTING")), "observe"),
+		codexHTTP:                  codexHTTPRefresh{preflight: truthyEnv(os.Getenv("CODEX_HTTP_AUTH_PREFLIGHT")), replay: truthyEnv(os.Getenv("CODEX_HTTP_AUTH_REPLAY"))},
 		globalProxy:                settings.ProxyURL,
 		db:                         db,
 		tokenCache:                 tc,
@@ -4902,10 +4952,13 @@ func NewStore(db *database.DB, tc cache.TokenCache, settings *database.SystemSet
 		routingSchedulers:          make(map[int64]*routingSchedulerEntry),
 		proxyPoolEnabled:           settings.ProxyPoolEnabled,
 		sessionBindings:            make(map[string]sessionAffinity),
-		sessionSlotReservations:    make(map[int64]map[string][]uint64),
+		sessionSlotReservations:    make(map[*Account]map[string][]uint64),
 		promptFilterNewAPIBindings: make(map[int64]database.PromptFilterNewAPIBinding),
 		oauthRefreshLocks:          make(map[string]*oauthRefreshLocalLock),
 		antigravityCoordinator:     NewAntigravityCoordinator(4),
+	}
+	if db != nil && os.Getenv("CODEX_QUOTA_OBSERVATION") == "observe" {
+		s.SetQuotaObserver(NewQuotaObserver(db, QuotaOptions{}))
 	}
 	s.maxConcurrency.Store(int64(settings.MaxConcurrency))
 	s.usageFramePersist.start(s)
@@ -4948,7 +5001,11 @@ func NewStore(db *database.DB, tc cache.TokenCache, settings *database.SystemSet
 	}
 	s.maxRateLimitRetries.Store(rateLimitRetries)
 	s.allowRemoteMigration.Store(settings.AllowRemoteMigration)
-	s.schedulerMode.Store(settings.SchedulerMode)
+	s.publishSchedulerMode(settings.SchedulerMode)
+	if p := settings.QuotaPolicy; p != nil && p.Version > 0 {
+		copy := p.Clone()
+		s.schedulerMode.Store(&schedulerModeSnapshot{mode: settings.SchedulerMode, epoch: s.QuotaModeEpoch(), policy: &copy})
+	}
 	s.SetAffinityMode(settings.AffinityMode)
 	s.SetSessionAffinitySpread(settings.SessionAffinitySpread)
 	s.SetGrokAffinityMode(grokAffinityModeFromConfig(settings.GrokConfig))
@@ -6149,7 +6206,9 @@ func (s *Store) Init(ctx context.Context) error {
 	if err := s.LoadPromptFilterNewAPIBindings(ctx); err != nil {
 		return fmt.Errorf("加载 NewAPI 平台绑定失败: %w", err)
 	}
-	s.startSchedulerOutboxConsumer(outboxWatermark)
+	// Outbox events mutate the account slice. Publish the initial scheduler
+	// and finish the lock-free startup scan before replaying those events.
+	defer s.startSchedulerOutboxConsumer(outboxWatermark)
 
 	if len(s.accounts) == 0 {
 		log.Println("⚠ 数据库中暂无账号，请通过管理后台添加")
@@ -6300,6 +6359,9 @@ func antigravityQuotaEpochFromRow(row *database.AccountRow) int64 {
 
 // buildAccountFromRow 将数据库账号行转换为运行时账号；凭据缺失或不可用时返回 nil。
 func (s *Store) buildAccountFromRow(ctx context.Context, row *database.AccountRow, modelCooldowns map[int64][]*database.AccountModelCooldownRow) *Account {
+	if row.Type == database.ProviderAccountType {
+		return nil // Dedicated provider credentials must never join the legacy scheduler.
+	}
 	rt := row.GetCredential("refresh_token")
 	st := row.GetCredential("session_token")
 	at := row.GetCredential("access_token")
@@ -6531,6 +6593,12 @@ func (s *Store) buildAccountFromRow(ctx context.Context, row *database.AccountRo
 		if account.Status != StatusError {
 			account.HealthTier = HealthTierHealthy
 		}
+	}
+
+	// A cold RT still needs a verified principal before HTTP preflight.
+	if s.CodexPreflightEnabled() && at == "" && account.isNativeCodexBearerLocked() && account.RefreshToken != "" {
+		account.AccountID = row.GetCredential("account_id")
+		account.Email = row.GetCredential("email")
 	}
 
 	// 尝试从 credentials 恢复已有的 AT
@@ -7095,6 +7163,12 @@ func (s *Store) flushGrokRateLimitSnapshots() {
 // Stop 停止后台刷新
 func (s *Store) Stop() {
 	s.stopOnce.Do(func() {
+		s.quotaPlanningStopped.Store(true)
+		s.quotaPolicyMu.Lock()
+		if p := s.quotaPlanning.Load(); p != nil {
+			p.stop()
+		}
+		s.quotaPolicyMu.Unlock()
 		if hub := s.availability.Load(); hub != nil {
 			hub.stop()
 		}
@@ -7122,6 +7196,7 @@ func (s *Store) Stop() {
 		s.DisableRefreshScheduler()
 	})
 	s.wg.Wait()
+	s.SetQuotaObserver(nil)
 }
 
 func (s *Store) startDBBackgroundTask(task func(context.Context)) bool {
@@ -7273,6 +7348,15 @@ const (
 )
 
 func (s *Store) tryAcquireAccountWithFailure(acc *Account, limit int64, updateSchedulerOnLimit bool) (bool, accountAcquireFailure) {
+	// Legacy scans and cached indexes can outlive the mode they started in.
+	// Only nextPaced may take a local slot after a shared reservation.
+	if s.QuotaPaced() {
+		return false, accountAcquireFailureUnavailable
+	}
+	return s.acquireLocalAccountSlot(acc, limit, updateSchedulerOnLimit)
+}
+
+func (s *Store) acquireLocalAccountSlot(acc *Account, limit int64, updateSchedulerOnLimit bool) (bool, accountAcquireFailure) {
 	if acc == nil || limit <= 0 {
 		return false, accountAcquireFailureDispatchLimit
 	}
@@ -7410,6 +7494,10 @@ func (s *Store) tryIndexedMissFallback() bool {
 
 // NextExcludingWithDispatch 按用量策略选号。spark 请求忽略账号级 5h/7d。
 func (s *Store) NextExcludingWithDispatch(apiKeyID int64, exclude map[int64]bool, filter AccountFilter, policy DispatchPolicy) *Account {
+	if s.QuotaPaced() {
+		a, _, _ := s.nextPaced("", apiKeyID, exclude, filter, false, 0, SelectionOptions{Policy: policy})
+		return a
+	}
 	started := time.Now()
 	filter = s.withUsableEgressFilter(filter)
 	lazyMode := s.GetLazyMode()
@@ -7659,6 +7747,10 @@ func (s *Store) acquireLazyCandidate(acc *Account, maxConcurrency int64) bool {
 }
 
 func (s *Store) nextExcludingWithFilterLazy(apiKeyID int64, exclude map[int64]bool, filter AccountFilter, policy DispatchPolicy) *Account {
+	if s.QuotaPaced() {
+		a, _, _ := s.nextPaced("", apiKeyID, exclude, filter, false, 0, SelectionOptions{Policy: policy})
+		return a
+	}
 	for attempts := 0; attempts < 16; attempts++ {
 		var best *Account
 		var metadataRefreshCandidate *Account
@@ -7921,6 +8013,13 @@ func (s *Store) nextForSessionWithFilter(key string, apiKeyID int64, exclude map
 	if s == nil {
 		return nil, "", SessionAffinityGuard{}
 	}
+	if s.QuotaPaced() {
+		return s.nextPaced(key, apiKeyID, exclude, filter, preserveBinding, 0, opts)
+	}
+	if opts.Quota != nil {
+		opts.Quota.result(ErrQuotaSelectionUnavailable, time.Time{})
+		return nil, "", SessionAffinityGuard{}
+	}
 	policy := opts.Policy
 	// 模型级配额门禁：整号门禁只在所有配额族都耗尽时才移出账号，这里按本次请求模型所在
 	// 族补一道过滤，绑定复用、续链、借用与 Fresh 选号共用同一个包装后的 filter。
@@ -8059,6 +8158,10 @@ func (s *Store) nextAccountForFreshAffinity(key string, apiKeyID int64, exclude 
 func (s *Store) nextAccountForFreshAffinityWithDispatch(key string, apiKeyID int64, exclude map[int64]bool, filter AccountFilter, opts SelectionOptions) *Account {
 	if s == nil {
 		return nil
+	}
+	if s.QuotaPaced() {
+		a, _, _ := s.nextPaced(key, apiKeyID, exclude, filter, false, 0, opts)
+		return a
 	}
 	policy := opts.Policy
 	// Antigravity 首绑 / Fresh 加权避险：handled=true 表示加权路径已接管本次选号（含号池
@@ -8271,18 +8374,23 @@ func (s *Store) affinityAccountStillHealthy(accountID int64) bool {
 }
 
 func (s *Store) getCachedSessionAffinity(key string) (sessionAffinity, bool) {
+	b, ok, _ := s.cachedSessionAffinity(context.Background(), key)
+	return b, ok
+}
+
+func (s *Store) cachedSessionAffinity(parent context.Context, key string) (sessionAffinity, bool, error) {
 	if s == nil || s.tokenCache == nil {
-		return sessionAffinity{}, false
+		return sessionAffinity{}, false, nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	ctx, cancel := context.WithTimeout(parent, 500*time.Millisecond)
 	defer cancel()
 	binding, ok, err := s.tokenCache.GetSessionAffinity(ctx, key)
 	if err != nil {
 		log.Printf("读取缓存会话粘性失败: %v", err)
-		return sessionAffinity{}, false
+		return sessionAffinity{}, false, err
 	}
 	if !ok || binding.AccountID == 0 {
-		return sessionAffinity{}, false
+		return sessionAffinity{}, false, nil
 	}
 	now := time.Now()
 	return sessionAffinity{
@@ -8291,7 +8399,7 @@ func (s *Store) getCachedSessionAffinity(key string) (sessionAffinity, bool) {
 		boundAt:    now,
 		lastUsedAt: now,
 		expiresAt:  now.Add(sessionAffinityTTL()),
-	}, true
+	}, true, nil
 }
 
 func (s *Store) takeByIDExcluding(id int64, apiKeyID int64, exclude map[int64]bool, filter AccountFilter) *Account {
@@ -8325,6 +8433,10 @@ func (s *Store) takeByIDMode(id int64, apiKeyID int64, exclude map[int64]bool, f
 func (s *Store) takeByIDModeWithCapacity(id int64, apiKeyID int64, exclude map[int64]bool, filter AccountFilter, continuation bool, sessionKey string, policy DispatchPolicy) (*Account, bool) {
 	if s == nil || id == 0 {
 		return nil, false
+	}
+	if s.QuotaPaced() {
+		a, _, _ := s.nextPaced(sessionKey, apiKeyID, exclude, filter, continuation, id, SelectionOptions{Policy: policy})
+		return a, false
 	}
 	if exclude != nil && exclude[id] {
 		return nil, false
@@ -8698,6 +8810,32 @@ func (s *Store) waitForSessionAvailableWithFilter(ctx context.Context, key strin
 	if timeout <= 0 || ctx.Err() != nil {
 		return nil, "", SessionAffinityGuard{}, ctx.Err()
 	}
+	var cancelUnsent func()
+	epoch := s.QuotaModeEpoch()
+	if epoch%2 != 0 {
+		timeout = min(timeout, 30*time.Second)
+		original := s.quotaOptions(opts).Quota
+		if original == nil || original.Reserve == nil || original.Preview == nil {
+			return nil, "", SessionAffinityGuard{}, ErrQuotaSelectionUnavailable
+		}
+		selectionCtx, stop := context.WithTimeout(ctx, timeout)
+		defer stop()
+		ctx = selectionCtx
+		if original.Context != nil {
+			unsubscribe := context.AfterFunc(original.Context, stop)
+			defer unsubscribe()
+			if err := original.Context.Err(); err != nil {
+				return nil, "", SessionAffinityGuard{}, err
+			}
+		}
+		opts.Quota = &QuotaSelection{parent: original, Context: selectionCtx, Preview: original.Preview, Decide: original.Decide, Affinity: original.Affinity, Bound: original.Bound, PlanTurn: original.PlanTurn,
+			Reserve: func(ctx context.Context, a *Account) (func(), error) {
+				abort, err := original.Reserve(ctx, a)
+				cancelUnsent = abort
+				return abort, err
+			}}
+		defer func() { original.result(opts.Quota.Err(), opts.Quota.Next()) }()
+	}
 	// 候选探测与选号同口径地看模型级配额门禁；选号本身由 nextForSessionWithFilter 自行
 	// 包装，这里传给它的仍是原始 filter，避免同一门禁叠两层。
 	candidateFilter := withAntigravityModelQuotaFilter(filter, opts.Model)
@@ -8794,10 +8932,25 @@ func (s *Store) waitForSessionAvailableWithFilter(ctx context.Context, key strin
 		var acc *Account
 		var proxyURL string
 		var guard SessionAffinityGuard
+		if s.QuotaModeEpoch() != epoch {
+			if opts.Quota != nil {
+				opts.Quota.result(ErrQuotaSelectionUnavailable, time.Time{})
+			}
+			return nil, "", SessionAffinityGuard{}, ErrQuotaSelectionUnavailable
+		}
 		acc, proxyURL, guard = s.nextForSessionWithFilter(key, apiKeyID, exclude, filter, preserveBinding, opts)
 		if acc != nil {
-			if ctx.Err() != nil || !time.Now().Before(expires) {
+			if ctx.Err() != nil || !time.Now().Before(expires) || s.QuotaModeEpoch() != epoch {
 				s.Release(acc)
+				if cancelUnsent != nil {
+					cancelUnsent()
+				}
+				if s.QuotaModeEpoch() != epoch {
+					if opts.Quota != nil {
+						opts.Quota.result(ErrQuotaSelectionUnavailable, time.Time{})
+					}
+					return nil, "", SessionAffinityGuard{}, ErrQuotaSelectionUnavailable
+				}
 				if metrics != nil {
 					if ctx.Err() != nil {
 						metrics.waitCanceled.Add(1)
@@ -8813,10 +8966,14 @@ func (s *Store) waitForSessionAvailableWithFilter(ctx context.Context, key strin
 			}
 			return acc, proxyURL, guard, nil
 		}
+		if err := opts.Quota.Err(); err != nil {
+			return nil, "", SessionAffinityGuard{}, err
+		}
 		if s.SchedulerEngine() == "legacy" && !hasCandidate() {
 			return nil, "", SessionAffinityGuard{}, nil
 		}
 		hub.finish(waiter, false, false, boundAccountID())
+		hub.recheckCredit(opts.Quota.Next())
 		if heartbeatTimer == nil {
 			if err := resetHeartbeat(); err != nil {
 				return nil, "", SessionAffinityGuard{}, err
@@ -8889,24 +9046,18 @@ func (s *Store) SetSessionSlotBufferEnabled(enabled bool) {
 	}
 
 	s.sessionMu.Lock()
-	releasedByAccount := make(map[int64]int64, len(s.sessionSlotReservations))
-	for accountID, bySession := range s.sessionSlotReservations {
-		for _, reservations := range bySession {
-			releasedByAccount[accountID] += int64(len(reservations))
-		}
-	}
-	s.sessionSlotReservations = make(map[int64]map[string][]uint64)
+	released := s.sessionSlotReservations
+	s.sessionSlotReservations = make(map[*Account]map[string][]uint64)
 	s.sessionMu.Unlock()
 
-	for _, acc := range s.accountSnapshotAccounts() {
-		if acc == nil {
-			continue
-		}
-		if count := releasedByAccount[acc.DBID]; count > 0 {
-			atomicSubtractFloorZero(&acc.OccupiedRequests, count)
+	// The same database ID may have been removed and reloaded since the
+	// slot was reserved. Return it to its actual owner, even after eviction.
+	for acc, bySession := range released {
+		for _, reservations := range bySession {
+			atomicSubtractFloorZero(&acc.OccupiedRequests, int64(len(reservations)))
 		}
 	}
-	if len(releasedByAccount) > 0 {
+	if len(released) > 0 {
 		s.notifySchedulerAvailability()
 	}
 }
@@ -8932,18 +9083,21 @@ func (s *Store) ReleaseForSession(acc *Account, sessionKey string) {
 		return
 	}
 	if s.sessionSlotReservations == nil {
-		s.sessionSlotReservations = make(map[int64]map[string][]uint64)
+		s.sessionSlotReservations = make(map[*Account]map[string][]uint64)
 	}
 	s.sessionSlotSequence++
 	reservationID := s.sessionSlotSequence
-	bySession := s.sessionSlotReservations[acc.DBID]
+	bySession := s.sessionSlotReservations[acc]
 	if bySession == nil {
 		bySession = make(map[string][]uint64)
-		s.sessionSlotReservations[acc.DBID] = bySession
+		s.sessionSlotReservations[acc] = bySession
 	}
 	bySession[sessionKey] = append(bySession[sessionKey], reservationID)
 	atomicDecrementIfPositive(&acc.ActiveRequests)
 	s.sessionMu.Unlock()
+	if s.QuotaPaced() {
+		s.notifySchedulerAccountAvailability(acc, false)
+	}
 
 	time.AfterFunc(buffer, func() {
 		s.expireSessionSlot(acc, sessionKey, reservationID)
@@ -8968,7 +9122,7 @@ func (s *Store) expireSessionSlot(acc *Account, sessionKey string, reservationID
 	}
 	released := false
 	s.sessionMu.Lock()
-	if bySession := s.sessionSlotReservations[acc.DBID]; bySession != nil {
+	if bySession := s.sessionSlotReservations[acc]; bySession != nil {
 		reservations := bySession[sessionKey]
 		for i, id := range reservations {
 			if id != reservationID {
@@ -8984,7 +9138,7 @@ func (s *Store) expireSessionSlot(acc *Account, sessionKey string, reservationID
 			bySession[sessionKey] = reservations
 		}
 		if len(bySession) == 0 {
-			delete(s.sessionSlotReservations, acc.DBID)
+			delete(s.sessionSlotReservations, acc)
 		}
 	}
 	s.sessionMu.Unlock()
@@ -8995,6 +9149,13 @@ func (s *Store) expireSessionSlot(acc *Account, sessionKey string, reservationID
 }
 
 func (s *Store) tryReclaimSessionSlot(acc *Account, sessionKey string, updateSchedulerOnLimit bool) bool {
+	if s.QuotaPaced() {
+		return false
+	}
+	return s.tryReclaimSessionSlotLimit(acc, sessionKey, updateSchedulerOnLimit, math.MaxInt64)
+}
+
+func (s *Store) tryReclaimSessionSlotLimit(acc *Account, sessionKey string, updateSchedulerOnLimit bool, limit int64) bool {
 	if s == nil || accountDispatchBlocked(acc) || strings.TrimSpace(sessionKey) == "" || !s.SessionSlotBufferEnabled() || s.GetSessionSlotBuffer() <= 0 {
 		return false
 	}
@@ -9002,7 +9163,9 @@ func (s *Store) tryReclaimSessionSlot(acc *Account, sessionKey string, updateSch
 
 	reclaimed := false
 	s.sessionMu.Lock()
-	if bySession := s.sessionSlotReservations[acc.DBID]; bySession != nil {
+	// The quota ceiling may have shrunk while multiple buffered requests
+	// were being re-admitted. Recheck at the point of ownership transfer.
+	if bySession := s.sessionSlotReservations[acc]; bySession != nil && acc.ActiveRequests.Load() < limit {
 		reservations := bySession[sessionKey]
 		if len(reservations) > 0 {
 			reservations = reservations[1:]
@@ -9012,7 +9175,7 @@ func (s *Store) tryReclaimSessionSlot(acc *Account, sessionKey string, updateSch
 				bySession[sessionKey] = reservations
 			}
 			if len(bySession) == 0 {
-				delete(s.sessionSlotReservations, acc.DBID)
+				delete(s.sessionSlotReservations, acc)
 			}
 			acc.ActiveRequests.Add(1)
 			reclaimed = true
@@ -9303,10 +9466,39 @@ func (s *Store) GetReasoningEffortModels() string {
 	return "[]"
 }
 
+type schedulerModeSnapshot struct {
+	mode   string
+	epoch  uint64
+	policy *database.QuotaPolicy
+}
+
+// QuotaModeEpoch changes on enforcement transitions or enforced revisions.
+// Odd epochs mean quota_paced. A flip back to the same mode cannot revive an
+// in-flight selection or permit. Reading one immutable snapshot is lock free.
+func (s *Store) QuotaModeEpoch() uint64 {
+	if s != nil {
+		if current := s.schedulerMode.Load(); current != nil {
+			return current.epoch
+		}
+	}
+	return 0
+}
+
+// Called during construction or under schedulerModeMu.
+func (s *Store) publishSchedulerMode(mode string) bool {
+	epoch := s.QuotaModeEpoch()
+	changed := (epoch%2 != 0) != (mode == SchedulerModeQuotaPaced)
+	if changed {
+		epoch++
+	}
+	s.schedulerMode.Store(&schedulerModeSnapshot{mode: mode, epoch: epoch})
+	return changed
+}
+
 // GetSchedulerMode 获取当前调度模式
 func (s *Store) GetSchedulerMode() string {
-	if v, ok := s.schedulerMode.Load().(string); ok && v != "" {
-		return v
+	if v := s.schedulerMode.Load(); v != nil && v.mode != "" {
+		return v.mode
 	}
 	return "round_robin"
 }
@@ -9314,12 +9506,23 @@ func (s *Store) GetSchedulerMode() string {
 // SetSchedulerMode 设置调度模式并传播到 FastScheduler
 func (s *Store) SetSchedulerMode(mode string) {
 	switch mode {
-	case "round_robin", "remaining_quota", "fill_first", SchedulerModeReset5hFirst:
+	case "round_robin", "remaining_quota", "fill_first", SchedulerModeReset5hFirst, SchedulerModeQuotaPaced:
 		// ok
 	default:
 		mode = "round_robin"
 	}
-	s.schedulerMode.Store(mode)
+	s.schedulerModeMu.Lock()
+	defer s.schedulerModeMu.Unlock()
+	// Managed revisions can only change through publishPolicy.
+	if s.activeQuotaPolicy() != nil {
+		return
+	}
+	if s.publishSchedulerMode(mode) {
+		s.InvalidateQuotaPlan("mode_changed")
+		if h := s.availability.Load(); h != nil {
+			h.notify()
+		}
+	}
 	if scheduler := s.getFastScheduler(); scheduler != nil {
 		scheduler.SetSchedulerMode(mode)
 	}
@@ -10012,7 +10215,12 @@ func (s *Store) AddAccounts(accounts []*Account) {
 func (s *Store) RemoveAccount(dbID int64) {
 	s.accountMutationMu.Lock()
 	defer s.accountMutationMu.Unlock()
+	s.removeAccountLocked(dbID)
+}
 
+// Caller holds accountMutationMu.
+func (s *Store) removeAccountLocked(dbID int64) {
+	s.InvalidateQuotaPlan("account_removed")
 	removed := false
 	s.mu.Lock()
 	for i, acc := range s.accounts {
@@ -10880,6 +11088,12 @@ func (s *Store) markDispatchCountLimitCooldown(acc *Account, resetAt time.Time, 
 	if s == nil || acc == nil {
 		return
 	}
+	// In paced mode the dispatch counter gates new local acquisitions.
+	// Turning the last valid dispatch into a 429 cooldown would also reject
+	// its own BeginSend and any other already-reserved local requests.
+	if s.QuotaPaced() {
+		return
+	}
 	now := time.Now()
 	if resetAt.IsZero() || !resetAt.After(now) {
 		resetAt = now.Add(dispatchCountFallbackWindow)
@@ -10888,6 +11102,7 @@ func (s *Store) markDispatchCountLimitCooldown(acc *Account, resetAt time.Time, 
 }
 
 func (s *Store) markCooldownUntil(acc *Account, until time.Time, reason string, updateScheduler bool) {
+	s.InvalidateQuotaPlan("cooldown")
 	if acc == nil {
 		return
 	}
@@ -10935,6 +11150,7 @@ func (s *Store) markCooldownUntil(acc *Account, until time.Time, reason string, 
 
 // markCooldown 根据 exactDuration 选择自适应或精确时长并应用账号冷却。
 func (s *Store) markCooldown(acc *Account, duration time.Duration, reason string, errorMsg string, exactDuration bool) {
+	s.InvalidateQuotaPlan("cooldown")
 	if acc == nil {
 		return
 	}
@@ -11392,6 +11608,7 @@ func (s *Store) markPermanentRefreshFailure(acc *Account, err error) {
 }
 
 func (s *Store) MarkError(acc *Account, errorMsg string) {
+	s.InvalidateQuotaPlan("account_failure")
 	if acc == nil {
 		return
 	}
@@ -12394,6 +12611,7 @@ func (s *Store) cleanExpiredFallback(ctx context.Context, ids []int64) int {
 
 // RemoveAccounts 批量从内存池移除账号（一次加锁、一次遍历，避免 O(n²)）
 func (s *Store) RemoveAccounts(dbIDs []int64) {
+	s.InvalidateQuotaPlan("accounts_removed")
 	if len(dbIDs) == 0 {
 		return
 	}

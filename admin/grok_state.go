@@ -112,6 +112,8 @@ func parseGrokAdminAccountID(c *gin.Context) (int64, bool) {
 
 func writeGrokAdminError(c *gin.Context, err error) {
 	switch {
+	case errors.Is(err, errUnmeteredInference):
+		writeError(c, http.StatusServiceUnavailable, err.Error())
 	case errors.Is(err, sql.ErrNoRows):
 		writeError(c, http.StatusNotFound, "账号不存在")
 	case errors.Is(err, errGrokAccountRequired):
@@ -933,6 +935,9 @@ func grokGenerationNeedsCapabilityProbe(account *auth.Account, state *database.G
 }
 
 func (h *Handler) runGrokCapabilityProbe(ctx context.Context, id int64, force bool) (*grokCapabilityProbeResponse, error) {
+	if h.adminInferenceBlocked() {
+		return nil, errUnmeteredInference
+	}
 	lock := accountProbeLock(id)
 	select {
 	case lock <- struct{}{}:
@@ -969,6 +974,9 @@ func (h *Handler) runGrokCapabilityProbe(ctx context.Context, id int64, force bo
 			key := grokCapabilityProbeKey(target.model, target.origin, string(protocol))
 			if previous, ok := existing[key]; !force && ok && previous.CredentialGeneration == generation && time.Now().Before(previous.ExpiresAt) {
 				continue
+			}
+			if h.adminInferenceBlocked() {
+				return nil, errUnmeteredInference
 			}
 			probeCtx, cancel := context.WithTimeout(ctx, grokCapabilityProbeTimeout)
 			started := time.Now()

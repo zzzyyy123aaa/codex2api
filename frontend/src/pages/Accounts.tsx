@@ -1,3 +1,4 @@
+import QuotaAccounts, { OwnerAccess } from "../components/QuotaAccounts";
 import { CooldownTimer, UsingCreditsBadge } from "../components/AccountStatusIndicators";
 import AccountResetCreditBadge from "../components/AccountResetCreditBadge";
 import AccountReauthorizationForm from "../components/AccountReauthorizationForm";
@@ -62,6 +63,7 @@ import KiroAccounts from "./KiroAccounts";
 import OpenCodeAccounts from "./OpenCodeAccounts";
 import { mergeAccountLiveState, useAccountLiveState } from "../hooks/useAccountLiveState";
 import PageHeader from "../components/PageHeader";
+import ResourceDashboard from "../components/ResourceDashboard";
 import {
   HeaderActionMenu,
   type HeaderActionMenuItem,
@@ -3005,13 +3007,19 @@ export default function Accounts() {
       controller.abort();
     };
   }, [providerView, refreshChannelMonitorBilling, responsesAccountIDsKey]);
-  const applyAccountLiveState = useCallback((response: AccountLiveStateResponse) => {
+  const applyAccountLiveState = useCallback((response: AccountLiveStateResponse, quotaRequested?: boolean) => {
     setData((current) => {
-      const accounts = mergeAccountLiveState(current.accounts, response);
+      const accounts = mergeAccountLiveState(current.accounts, response, quotaRequested);
       return accounts === current.accounts ? current : { ...current, accounts };
     });
   }, [setData]);
-  useAccountLiveState(visibleAccountIDs, applyAccountLiveState, providerView === "codex");
+  const [quotaLive, setQuotaLive] = useState(false);
+  const [quotaFailed, setQuotaFailed] = useState<boolean>();
+  useEffect(() => {
+    setQuotaFailed(undefined);
+    if (providerView !== "codex") setQuotaLive(false);
+  }, [quotaLive, providerView]);
+  useAccountLiveState(visibleAccountIDs, applyAccountLiveState, providerView === "codex", quotaLive, setQuotaFailed);
   const loadAccountDetail = useCallback(
     (account: AccountRow) =>
       account.detail_loaded ? Promise.resolve(account) : api.getAccount(account.id),
@@ -6650,6 +6658,8 @@ export default function Accounts() {
             }
             actions={
               <>
+                <ResourceDashboard view="resources" />
+                {providerView === "codex" && <><QuotaAccounts rows={data.accounts} onOpenChange={setQuotaLive} status={quotaFailed === undefined ? "loading" : quotaFailed ? "error" : "ready"} /><OwnerAccess /></>}
                 {(() => {
                   // 「管理」只收低频项；测试连接 / 导入 / 导出 / 清理常驻在外。
                   const manageSections: HeaderActionMenuSection[] = [

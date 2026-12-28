@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next'
 import { Loader2, RefreshCw } from 'lucide-react'
 import { api } from '../api'
 import OpsTabs from '../components/OpsTabs'
+import QuotaForecast from '../components/QuotaForecast'
 import PageHeader from '../components/PageHeader'
 import { StatTile } from '../components/StatTile'
 import Pagination from '../components/Pagination'
@@ -149,6 +150,7 @@ export default function SchedulerBoard() {
           }
         />
         <OpsTabs />
+        <QuotaForecast initial="forecast" />
 
         {error && accounts.length > 0 ? (
           <div className="mb-2 flex items-center justify-between gap-3 rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive" role="alert">

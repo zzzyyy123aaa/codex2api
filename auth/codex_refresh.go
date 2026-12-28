@@ -20,7 +20,33 @@ func (s *Store) SetCodexOAuthKeepalive(enabled bool) { s.codexOAuthKeepalive.Sto
 // rotating RT. Persist before publishing, and retry the persistence operation
 // (not OAuth) when the database temporarily fails.
 func (s *Store) refreshCodexAccount(ctx context.Context, acc *Account, force bool) error {
+	return s.refreshCodexExpected(ctx, acc, force, nil)
+}
+
+func (s *Store) refreshCodexExpected(ctx context.Context, acc *Account, force bool, expected *CodexCredential) error {
 	importID, _ := ctx.Value(codexModelWarmupContextKey{}).(int64)
+	if expected != nil {
+		cur := acc.CodexCredential()
+		if cur.replaces(*expected) {
+			return nil
+		}
+		if cur.Stamp != expected.Stamp {
+			return database.ErrCodexCredentialsChanged
+		}
+		if !cur.CanRefresh {
+			if s.db == nil {
+				return ErrCodexWait
+			}
+			row, err := s.db.GetAccountByID(ctx, acc.DBID)
+			if err != nil {
+				return err
+			}
+			if row == nil || !row.Enabled || row.Status != "active" || row.GetCredential("access_token") == cur.Bearer {
+				return ErrCodexWait
+			}
+			return s.publishCodexRefresh(ctx, acc)
+		}
+	}
 	var lease *oauthRefreshLease
 	for retries := 0; ; retries++ {
 		if retries >= 4 {
@@ -33,6 +59,15 @@ func (s *Store) refreshCodexAccount(ctx context.Context, acc *Account, force boo
 			break
 		}
 		var err error
+		if expected != nil {
+			cur := acc.CodexCredential()
+			if cur.replaces(*expected) {
+				return nil
+			}
+			if cur.Stamp != expected.Stamp {
+				return database.ErrCodexCredentialsChanged
+			}
+		}
 		lease, err = s.acquireOAuthRefreshLease(ctx, rt)
 		if err != nil {
 			return err
@@ -41,6 +76,16 @@ func (s *Store) refreshCodexAccount(ctx context.Context, acc *Account, force boo
 		if err != nil {
 			lease.Release()
 			return fmt.Errorf("刷新前读取最新凭据失败: %w", err)
+		}
+		if expected != nil {
+			cur := acc.CodexCredential()
+			if cur.Stamp != expected.Stamp || changed {
+				defer lease.Release()
+				if cur.replaces(*expected) {
+					return s.publishCodexRefresh(ctx, acc)
+				}
+				return database.ErrCodexCredentialsChanged
+			}
 		}
 		if changed {
 			lease.Release()
@@ -55,8 +100,15 @@ func (s *Store) refreshCodexAccount(ctx context.Context, acc *Account, force boo
 		break
 	}
 	acc.mu.RLock()
+	snapshot := acc.codexCredentialLocked()
 	rt, st, oldAT, dbID, generation := strings.TrimSpace(acc.RefreshToken), acc.SessionToken, acc.AccessToken, acc.DBID, acc.CredentialGeneration
 	acc.mu.RUnlock()
+	if expected != nil && (snapshot.Stamp != expected.Stamp || lease == nil) {
+		return database.ErrCodexCredentialsChanged
+	}
+	if lease != nil && oauthRefreshTokenFingerprint(rt) != lease.fingerprint {
+		return database.ErrCodexCredentialsChanged
+	}
 	if !force && s.tokenCache != nil {
 		cached, err := s.tokenCache.GetAccessToken(ctx, dbID)
 		if err != nil && s.tokenCache.SharedAcrossInstances() {
@@ -93,9 +145,13 @@ func (s *Store) refreshCodexAccount(ctx context.Context, acc *Account, force boo
 	var attempt *database.CodexRefreshAttempt
 	if rt != "" && s.db != nil {
 		var err error
-		attempt, err = s.db.BeginCodexRefresh(ctx, dbID, generation, rt)
+		if s.CodexHTTPRefreshEnabled() && snapshot.Stamp.ID > 0 {
+			attempt, err = s.db.BeginCheckedCodexRefresh(ctx, snapshot.Stamp, rt, expected != nil)
+		} else {
+			attempt, err = s.db.BeginCodexRefresh(ctx, dbID, generation, rt)
+		}
 		if err != nil {
-			if errors.Is(err, database.ErrCodexRefreshUncertain) {
+			if errors.Is(err, database.ErrCodexRefreshUncertain) && !s.CodexHTTPRefreshEnabled() {
 				s.MarkError(acc, err.Error())
 			}
 			return err
@@ -132,10 +188,22 @@ func (s *Store) refreshCodexAccount(ctx context.Context, acc *Account, force boo
 		}
 		if attempt != nil {
 			failureCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-			if saveErr := s.db.FailCodexRefresh(failureCtx, attempt, message, uncertain); saveErr != nil {
+			var backoff []time.Duration
+			if s.CodexHTTPRefreshEnabled() {
+				delay := 10 * time.Second
+				if IsPermanentRefreshFailure(err) {
+					delay = 6 * time.Hour
+				}
+				backoff = []time.Duration{delay}
+			}
+			if saveErr := s.db.FailCodexRefresh(failureCtx, attempt, message, uncertain, backoff...); saveErr != nil {
 				log.Printf("[账号 %d] 保存刷新失败状态失败，保留刷新保护记录: %v", dbID, saveErr)
 			}
 			cancel()
+		}
+		if attempt != nil && s.CodexHTTPRefreshEnabled() && (uncertain || IsPermanentRefreshFailure(err)) {
+			s.recordCodexExchangeFailure(acc, snapshot, message, !uncertain)
+			return errors.New(message)
 		}
 		if uncertain {
 			s.MarkError(acc, message)
@@ -184,7 +252,11 @@ func (s *Store) refreshCodexAccount(ctx context.Context, acc *Account, force boo
 		}
 		if err != nil {
 			message := "新 Token 保存失败，已停止重复消费旧 RT；请重新授权导入凭据"
-			s.MarkError(acc, message)
+			if s.CodexHTTPRefreshEnabled() {
+				s.recordCodexExchangeFailure(acc, snapshot, message, false)
+			} else {
+				s.MarkError(acc, message)
+			}
 			return fmt.Errorf("%s: %w", message, err)
 		}
 	} else if s.db != nil {
@@ -449,6 +521,7 @@ func (s *Store) probeCodexAuthorization(ctx context.Context, acc *Account, probe
 			return
 		}
 	}
+	acc.codexRejected = database.CodexBearer{}
 	acc.Status, acc.HealthTier = StatusReady, HealthTierWarm
 	acc.CooldownUtil, acc.CooldownReason, acc.ErrorMsg = time.Time{}, "", ""
 	acc.usageCooldownPersistPending, acc.usageCooldownClearErrorPending = false, false

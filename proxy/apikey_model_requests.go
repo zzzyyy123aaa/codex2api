@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,12 +23,13 @@ type apiKeyModelRequestContextKey struct{}
 // A charge identity belongs to one incoming request, not its transport or
 // account attempts. It is never taken from a client-controlled request ID.
 type apiKeyModelRequestQuota struct {
-	db        *database.DB
-	keyID     int64
-	requestID string
-	rules     []database.APIKeyModelRequestLimit
-	mu        sync.Mutex
-	admitted  bool
+	policyDigest [32]byte
+	db           *database.DB
+	keyID        int64
+	requestID    string
+	rules        []database.APIKeyModelRequestLimit
+	mu           sync.Mutex
+	admitted     bool
 }
 
 type apiKeyModelRequestQuotaError struct {
@@ -45,6 +47,17 @@ func apiKeyModelRequestError(err error) *apiKeyModelRequestQuotaError {
 	return nil
 }
 
+// Capture only the authorization projection, excluding mutable usage.
+// A request authenticated from the short-lived cache cannot acquire a
+// fresh revision for an older IP, scope, model or group policy.
+func quotaKeyPolicy(row *database.APIKeyRow) [32]byte {
+	b, err := json.Marshal([]any{row.ID, row.Key, row.AllowedGroupIDs, row.Limits})
+	if err != nil {
+		return [32]byte{}
+	}
+	return sha256.Sum256(b)
+}
+
 func (h *Handler) attachAPIKeyModelRequestQuota(c *gin.Context, newTurn bool) {
 	if c == nil || c.Request == nil {
 		return
@@ -59,6 +72,9 @@ func (h *Handler) attachAPIKeyModelRequestQuota(c *gin.Context, newTurn bool) {
 	state := &apiKeyModelRequestQuota{
 		db: h.db, keyID: row.ID, requestID: NewUpstreamSessionUUID(),
 		rules: append([]database.APIKeyModelRequestLimit(nil), row.Limits.ModelRequestLimits...),
+	}
+	if h.store.QuotaPaced() {
+		state.policyDigest = quotaKeyPolicy(row)
 	}
 	c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), apiKeyModelRequestContextKey{}, state))
 }
@@ -90,7 +106,7 @@ func (h *Handler) refreshResponsesWSKeyPolicy(c *gin.Context) *api.APIError {
 // boundary, after model mapping and validation. A transport failure after this
 // boundary is conservatively counted; retries share the durable charge ID.
 func ConsumeAPIKeyModelRequestQuota(ctx context.Context, model string) error {
-	if ctx == nil {
+	if ctx == nil || QuotaEnforced(ctx) {
 		return nil
 	}
 	state, _ := ctx.Value(apiKeyModelRequestContextKey{}).(*apiKeyModelRequestQuota)
@@ -132,6 +148,9 @@ func ConsumeAPIKeyModelRequestQuota(ctx context.Context, model string) error {
 // Keep retry heartbeats from committing HTTP 200 before the first quota
 // admission. Requests without model budgets retain their existing behavior.
 func apiKeyModelRequestAdmissionPending(ctx context.Context) bool {
+	if d := quotaDemandFrom(ctx); d != nil && d.flow != nil {
+		return !d.flow.admitted.Load()
+	}
 	if ctx == nil {
 		return false
 	}

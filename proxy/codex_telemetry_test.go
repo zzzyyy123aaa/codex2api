@@ -379,8 +379,28 @@ func TestCodexTelemetryTimingProbeGate(t *testing.T) {
 	}
 }
 
+// Parsing a synthetic terminal event calls finish even with telemetry off.
+// Drain its metrics synchronously here so a delayed global worker cannot
+// send into another test's Resin server (or make an external request).
+func isolateTerminalTelemetry(t *testing.T) {
+	t.Helper()
+	old := codexTelemetryGlobal
+	local := newCodexTelemetryManager()
+	local.once.Do(func() {}) // keep all jobs in the in-memory queue
+	codexTelemetryGlobal = local
+	t.Cleanup(func() {
+		codexTelemetryGlobal = old
+		before := len(local.queue)
+		local.flushMetrics(time.Now())
+		if got := len(local.queue) - before; got != 1 {
+			t.Errorf("queued %d terminal metric batches, want 1", got)
+		}
+	})
+}
+
 // TestCodexTelemetryTimingProbeRecordsParse 校验探针开启时统计事件数与解析耗时。
 func TestCodexTelemetryTimingProbeRecordsParse(t *testing.T) {
+	isolateTerminalTelemetry(t)
 	t.Setenv("CODEX_TELEMETRY_TIMING_DEBUG", "1")
 	attempt := &codexTelemetryAttempt{profile: testCodexTelemetryProfile(), timing: true}
 	stream := "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n" +
@@ -404,6 +424,7 @@ func TestCodexTelemetryTimingProbeRecordsParse(t *testing.T) {
 // wsrelay.websocketResponseToHTTP 把每个 WebSocket 帧写成 `data: <json>\n\n`，
 // 与 HTTP 路径同形，所以两种传输共用同一套观测逻辑。
 func TestCodexTelemetryParsesWebsocketSSE(t *testing.T) {
+	isolateTerminalTelemetry(t)
 	attempt := &codexTelemetryAttempt{profile: testCodexTelemetryProfile()}
 	stream := "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n" +
 		"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ws\"}}\n\n"
@@ -504,6 +525,7 @@ func TestCodexTelemetryProfileIgnoresLocalAffinityKey(t *testing.T) {
 }
 
 func TestCodexTelemetryBodyCloseRacesRead(t *testing.T) {
+	isolateTerminalTelemetry(t)
 	pr, pw := io.Pipe()
 	attempt := &codexTelemetryAttempt{profile: testCodexTelemetryProfile()}
 	body := &codexTelemetryBody{ReadCloser: pr, attempt: attempt}

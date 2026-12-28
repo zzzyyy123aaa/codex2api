@@ -791,6 +791,9 @@ func (h *Handler) Messages(c *gin.Context) {
 
 	capacityShedRetries := map[int64]int{}
 	selectionOpts := selectionOptionsForRequest(c, effectiveModel, auth.DispatchPolicyStandard)
+	h.recordRoutedArrival(c, sessionIdentity, "messages", effectiveModel, reasoningEffort, len(rawBody))
+	defer finishHTTPDemand(c)
+	defer releaseQuotaSelection(c.Request.Context())
 	var affinityGuard auth.SessionAffinityGuard
 	var selectionErr error
 	grokQualityAttempts := 0
@@ -1359,7 +1362,7 @@ func (h *Handler) Messages(c *gin.Context) {
 				decision = h.applyCooldownForModel(account, resp.StatusCode, errBody, resp, attemptEffectiveModel)
 			}
 			logAntigravityRateLimitDiagnostics("/v1/messages", attempt+1, account, model, attemptEffectiveModel, resp.StatusCode, errBody, resp, decision)
-			shouldRetry := !antigravityRequestRefused && shouldRetryHTTPStatus(resp.StatusCode, errBody, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, continuousRetryPolicy)
+			shouldRetry := quotaHTTPRetryAllowed(c, resp.StatusCode) && !antigravityRequestRefused && shouldRetryHTTPStatus(resp.StatusCode, errBody, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, continuousRetryPolicy)
 			if !shouldRetry && creditBalanceRejected && retryBudgetAvailable(generalRetries, maxRetries) {
 				generalRetries++
 				shouldRetry = true
@@ -1507,7 +1510,7 @@ func (h *Handler) Messages(c *gin.Context) {
 			ttftGuard.Stop()
 			resp.Body.Close()
 			downstreamWrote := streamAttempt.downstreamWrote(wroteAnyBody)
-			if shouldTransparentRetryStreamWithBudgets(outcome, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, downstreamWrote, c.Request.Context().Err(), nil, continuousRetryPolicy) {
+			if !QuotaEnforced(c.Request.Context()) && shouldTransparentRetryStreamWithBudgets(outcome, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, downstreamWrote, c.Request.Context().Err(), nil, continuousRetryPolicy) {
 				rememberContinuousRetryStreamFailure(c.Request.Context(), outcome, outcome.failurePayload)
 				_ = streamAttempt.Close()
 				retryLog := database.UsageLogInput{
@@ -1680,7 +1683,7 @@ func (h *Handler) Messages(c *gin.Context) {
 					return false
 				}
 				parsed := gjson.ParseBytes(data)
-				ApplyCodexUsageEventFrame(h.store, account, eventType, parsed, time.Now())
+				applyQuotaUsageFrame(h.store, account, eventType, parsed, time.Now(), resp)
 
 				// TTFT 跟踪
 				ttftGuard.MarkProgress(eventType)
@@ -1853,7 +1856,7 @@ func (h *Handler) Messages(c *gin.Context) {
 					return false
 				}
 				parsed := gjson.ParseBytes(data)
-				ApplyCodexUsageEventFrame(h.store, account, eventType, parsed, time.Now())
+				applyQuotaUsageFrame(h.store, account, eventType, parsed, time.Now(), resp)
 				if eventType == "error" {
 					terminalFailurePayload = terminalUpstreamErrorPayload(data)
 					gotTerminal = true
@@ -1948,7 +1951,7 @@ func (h *Handler) Messages(c *gin.Context) {
 			wsHTTPFallback.Retain(account, proxyURL, time.Since(start), reason)
 			continue
 		}
-		if shouldFallbackWebsocketMessageTooBigToHTTP(outcome, useWebsocket, downstreamWrote, c.Request.Context().Err(), writeErr) && !account.OpenAIResponsesUsesUpstreamWebsocket() {
+		if !QuotaEnforced(c.Request.Context()) && shouldFallbackWebsocketMessageTooBigToHTTP(outcome, useWebsocket, downstreamWrote, c.Request.Context().Err(), writeErr) && !account.OpenAIResponsesUsesUpstreamWebsocket() {
 			_ = streamAttempt.Close()
 			wsElapsed := time.Since(start)
 			resp.Body.Close()
@@ -1957,7 +1960,7 @@ func (h *Handler) Messages(c *gin.Context) {
 				wsHTTPFallback.ID(), wsHTTPFallback.Source(), attempt+1, account.ID(), wsElapsed.Milliseconds(), outcome.failureMessage)
 			continue
 		}
-		if shouldTransparentRetryStreamWithBudgets(outcome, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, downstreamWrote, c.Request.Context().Err(), writeErr, continuousRetryPolicy) {
+		if !QuotaEnforced(c.Request.Context()) && shouldTransparentRetryStreamWithBudgets(outcome, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, downstreamWrote, c.Request.Context().Err(), writeErr, continuousRetryPolicy) {
 			rememberContinuousRetryStreamFailure(c.Request.Context(), outcome, terminalFailurePayload)
 			_ = streamAttempt.Close()
 			clearNewAPIUpstreamCyberPolicyDecision(c)

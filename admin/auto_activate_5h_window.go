@@ -102,7 +102,7 @@ func (h *Handler) runAutoActivate5hScan(ctx context.Context, now time.Time) auto
 		log.Printf("[auto-activate-5h] 读取系统设置失败，已跳过本轮扫描: %v", settingsErr)
 		return stats
 	}
-	if !enabled || h == nil || h.store == nil {
+	if !enabled || h == nil || h.store == nil || h.adminInferenceBlocked() {
 		return stats
 	}
 
@@ -188,6 +188,9 @@ func (h *Handler) autoActivate5hForAccount(ctx context.Context, account *auth.Ac
 }
 
 func (h *Handler) activate5hWindowRequest(ctx context.Context, account *auth.Account) error {
+	if h.adminInferenceBlocked() {
+		return errUnmeteredInference
+	}
 	if h != nil && h.activate5hWindow != nil {
 		return h.activate5hWindow(ctx, account)
 	}

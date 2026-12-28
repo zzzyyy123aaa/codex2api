@@ -1,0 +1,102 @@
+{
+  "version": 1,
+  "scope": "offline_provider_sim",
+  "supported": [
+    "manual",
+    "auto",
+    "responses_json",
+    "responses_sse",
+    "chat_json",
+    "serial_tools"
+  ],
+  "rejected": {
+    "wrong_key": 403,
+    "unknown_alias": 403,
+    "wrong_pin": 403,
+    "private_parent": 400,
+    "private_file": 400,
+    "parallel_tools": 400,
+    "revoked": 403
+  },
+  "unverified": [
+    "live_endpoint",
+    "official_desktop",
+    "real_entitlement",
+    "real_invoice"
+  ],
+  "usage": {
+    "input": 1000,
+    "cached": 800,
+    "output": 100,
+    "reasoning": 30,
+    "total": 1100
+  },
+  "channels": [
+    {
+      "platform": "codex",
+      "product": "subscription",
+      "region": "global",
+      "protocol": "codex",
+      "alias": "provider/codex/mini",
+      "endpoint": "https://chatgpt.com/backend-api/codex/responses",
+      "currency": "",
+      "cache_state": "known",
+      "ledger": "dual_window"
+    },
+    {
+      "platform": "openai",
+      "product": "api",
+      "region": "global",
+      "protocol": "responses",
+      "alias": "provider/openai/mini",
+      "endpoint": "https://api.openai.com/v1/responses",
+      "currency": "USD",
+      "cache_state": "known",
+      "ledger": "USD"
+    },
+    {
+      "platform": "deepseek",
+      "product": "api",
+      "region": "cn",
+      "protocol": "responses",
+      "alias": "provider/deepseek/mini",
+      "endpoint": "https://api.deepseek.com/responses",
+      "currency": "CNY",
+      "cache_state": "missing",
+      "ledger": "CNY"
+    },
+    {
+      "platform": "bailian",
+      "product": "payg",
+      "region": "cn-beijing",
+      "protocol": "responses",
+      "alias": "provider/bailian/payg/mini",
+      "endpoint": "https://dashscope.aliyuncs.com/compatible-mode/v1/responses",
+      "currency": "CNY",
+      "cache_state": "known",
+      "ledger": "CNY"
+    },
+    {
+      "platform": "ark",
+      "product": "payg",
+      "region": "cn-beijing",
+      "protocol": "responses",
+      "alias": "provider/ark/payg/mini",
+      "endpoint": "https://ark.cn-beijing.volces.com/api/v3/responses",
+      "currency": "CNY",
+      "cache_state": "known",
+      "ledger": "CNY"
+    },
+    {
+      "platform": "kilo",
+      "product": "pass",
+      "region": "global",
+      "protocol": "chat",
+      "alias": "provider/kilo/mini",
+      "endpoint": "https://ai-gateway.kilo.ai/api/v1/chat/completions",
+      "currency": "",
+      "cache_state": "known",
+      "ledger": "credits"
+    }
+  ]
+}

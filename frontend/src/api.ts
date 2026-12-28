@@ -247,7 +247,7 @@ function extractAdminErrorMessage(body: string, status: number): string {
   return body
 }
 
-async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
   const headers = new Headers(options.headers)
   const isFormData = typeof FormData !== 'undefined' && options.body instanceof FormData
   if (options.body !== undefined && options.body !== null && !isFormData && !headers.has('Content-Type')) {
@@ -652,7 +652,14 @@ export interface IPGeoDatabaseUpdateResult extends IPGeoDatabaseStatus {
   message: string
 }
 
+import type { QuotaSettings, QuotaForecastData, QuotaDecisions } from './types'
+
 export const api = {
+  quotaSettings: (signal?:AbortSignal) => request<QuotaSettings>('/quota/policy', { signal, redirect: 'error' }),
+  saveQuotaSettings: (data:Pick<QuotaSettings,'scheduler_mode'|'quota_policy'>) =>
+    request<QuotaSettings>('/quota/policy', { method: 'PUT', body: JSON.stringify(data), timeoutMs: 12000, redirect: 'error' }),
+  quotaForecast: (signal:AbortSignal) => request<QuotaForecastData>('/quota/forecast?hours=168', { signal, redirect: 'error' }),
+  quotaDecisions: (offset:number,signal:AbortSignal) => request<QuotaDecisions>('/quota/decisions?limit=25&offset='+offset, { signal, redirect: 'error' }),
   getKeyUsageAccountPermissions: (id: number) => request<{ view_enabled: boolean; reset_enabled: boolean }>(`/key-usage-account-permissions/${id}`),
   setKeyUsageAccountPermissions: (id: number, data: { view_enabled: boolean; reset_enabled: boolean }) =>
     request<{ view_enabled: boolean; reset_enabled: boolean }>(`/key-usage-account-permissions/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
@@ -763,9 +770,10 @@ export const api = {
     const query = new URLSearchParams({ ids: ids.join(',') })
     return request<AccountPageStatsResponse>(`/accounts/page-stats?${query}`, { signal })
   },
-  getAccountLiveState: (ids: number[], signal?: AbortSignal) => {
+  getAccountLiveState: (ids: number[], signal?: AbortSignal, quota = false) => {
     const query = new URLSearchParams({ ids: ids.join(',') })
-    return request<AccountLiveStateResponse>(`/accounts/live?${query}`, { signal })
+    if (quota) query.set('quota', '1')
+    return request<AccountLiveStateResponse>(`/accounts/live?${query}`, { signal, redirect: 'error' })
   },
   addAccount: (data: AddAccountRequest) =>
     request<CreateAccountResponse>('/accounts', { method: 'POST', body: JSON.stringify(data) }),
@@ -1605,7 +1613,7 @@ export const api = {
   clearUsageLogs: () =>
     request<MessageResponse>('/usage/logs', { method: 'DELETE' }),
   getSetupHints: () => request<SetupHintsResponse>('/setup-hints'),
-  getSettings: () => request<SystemSettings>('/settings'),
+  getSettings: () => request<SystemSettings>('/settings', { redirect: 'error' }),
   getClaudeConfig: () =>
     request<ClaudeGlobalConfig>('/settings/claude-config'),
   updateClaudeConfig: (data: ClaudeGlobalConfig) =>
@@ -1629,7 +1637,7 @@ export const api = {
   previewCodexUserAgent: (data: { config: string; client_compat_mode?: string; codex_min_cli_version?: string }) =>
     request<CodexUserAgentPreview>('/settings/codex-user-agent/preview', { method: 'POST', body: JSON.stringify(data) }),
   updateSettings: (data: Partial<SystemSettings>) =>
-    request<SystemSettings>('/settings', { method: 'PUT', body: JSON.stringify(data) }),
+    request<SystemSettings>('/settings', { method: 'PUT', body: JSON.stringify(data), redirect: 'error' }),
   uploadBackground: (file: File) => {
     const form = new FormData()
     form.set('file', file)

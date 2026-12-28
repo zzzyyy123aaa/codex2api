@@ -10,6 +10,7 @@ import (
 
 	"github.com/codex2api/api"
 	"github.com/codex2api/auth"
+	"github.com/codex2api/database"
 	"github.com/codex2api/proxy/internal/wssteer"
 	"github.com/codex2api/security"
 	"github.com/gin-gonic/gin"
@@ -21,21 +22,28 @@ import (
 // The current account and transport lease may not be exchanged after admission.
 type responsesWSSteerTarget struct {
 	account                    *auth.Account
+	groupRoute                 database.QuotaGroupRoute
 	generation                 int64
 	publicModel, upstreamModel string
 	cancel                     context.CancelFunc
 }
 
 type responsesWSSteering struct {
-	target      *responsesWSSteerTarget
-	createdID   string
-	lease       wssteer.Lease
-	input       json.RawMessage
-	reservation *security.RequestMemoryReservation
-	timer       *time.Timer
+	handshake       database.QuotaRef
+	ownerDone       <-chan struct{}
+	enforced        bool
+	pending, active *QuotaSend
+	target          *responsesWSSteerTarget
+	createdID       string
+	lease           wssteer.Lease
+	input           json.RawMessage
+	reservation     *security.RequestMemoryReservation
+	timer           *time.Timer
 }
 
 func (s *responsesWSSteering) clear() {
+	// The caller settles any detached attempt after dropping the turn lock.
+	s.pending = nil
 	if s.timer != nil {
 		s.timer.Stop()
 		s.timer = nil
@@ -77,13 +85,15 @@ func configureWSSteering(ctx context.Context, account *auth.Account, publicModel
 	if state == nil {
 		return
 	}
-	state.mu.Lock()
-	defer state.mu.Unlock()
-	state.steering.target = nil
-	state.steering.createdID = ""
+	var target *responsesWSSteerTarget
 	if enabled && supportsWSSteer(raw, upstreamModel) && supportsWSSteer(outbound, upstreamModel) {
-		state.steering.target = &responsesWSSteerTarget{account: account, generation: account.GetCredentialGeneration(), publicModel: publicModel, upstreamModel: upstreamModel, cancel: cancel}
+		target = &responsesWSSteerTarget{account: account, generation: account.GetCredentialGeneration(), publicModel: publicModel, upstreamModel: upstreamModel, cancel: cancel}
+		target.groupRoute, _ = ctx.Value(quotaGroupRouteKey{}).(database.QuotaGroupRoute)
 	}
+	state.mu.Lock()
+	state.steering.target = target
+	state.steering.createdID = ""
+	state.mu.Unlock()
 }
 
 // Only canonical fields, without duplicates, may reach the control channel.
@@ -166,6 +176,7 @@ func (h *Handler) handleWSSteer(c *gin.Context, conn *websocket.Conn, registry *
 	}
 	state.mu.Lock()
 	target, binding := state.steering.target, state.binding
+	handshake := state.steering.handshake
 	err := state.canSteerLocked(parent.String())
 	state.mu.Unlock()
 	reject := func(e *api.APIError) error {
@@ -227,33 +238,106 @@ func (h *Handler) handleWSSteer(c *gin.Context, conn *websocket.Conn, registry *
 	if scopeBudgetGateFromContext(frame).blocks(account) {
 		return reject(api.NewAPIError(api.ErrCodeRateLimitReached, "Account budget exhausted", api.ErrorTypeRateLimit))
 	}
-	state.mu.Lock()
-	defer state.mu.Unlock()
-	if state.binding != binding || state.steering.target != target || target.generation != account.GetCredentialGeneration() {
-		return reject(api.NewAPIError(api.ErrCodeInvalidRequest, "Steering target changed", api.ErrorTypeInvalidRequest))
-	}
-	if apiErr := state.canSteerLocked(parent.String()); apiErr != nil {
-		return reject(apiErr)
-	}
 	reservation, ok := security.TryAcquireRequestMemory(int64(len(input.Raw)))
 	if !ok {
 		return reject(api.ErrServiceUnavailable)
 	}
-	if quotaErr := ConsumeAPIKeyModelRequestQuota(frame.Request.Context(), target.upstreamModel); quotaErr != nil {
+	// Steering is an independently admitted user turn. It shares the socket
+	// and transport trace with its parent, never the parent's demand ID.
+	ctx := frame.Request.Context()
+	// Steering has a new logical ID but is bound to the parent turn's
+	// account. Its minimal payload cannot reproduce a body fingerprint.
+	ctx = context.WithValue(ctx, quotaGroupRouteKey{}, target.groupRoute)
+	var id string
+	if key, _ := ctx.Value(apiKeyModelRequestContextKey{}).(*apiKeyModelRequestQuota); key != nil {
+		id = key.requestID
+	}
+	ctx = withStoreQuotaArrival(ctx, h.store, id, "responses", target.publicModel, "", len(raw))
+	route := responseDemandRoute(nil, account.ID())
+	route.protocol = "responses_ws_steer"
+	quotaDemandFrom(ctx).captureArrival(h.store, keyID, route)
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			finishDemand(ctx, 0, nil)
+		}
+	}()
+	if quotaErr := ConsumeAPIKeyModelRequestQuota(ctx, target.upstreamModel); quotaErr != nil {
 		reservation.Release()
 		if e := apiKeyModelRequestError(quotaErr); e != nil {
 			return reject(e.apiErr)
 		}
 		return reject(api.ErrServiceUnavailable)
 	}
-	if sendErr := state.send(raw); sendErr != nil {
+	account.Mu().RLock()
+	wire := CaptureQuotaWireLocked(ctx, account)
+	account.Mu().RUnlock()
+	if wire != nil {
+		wire.model = quotaLabel(target.upstreamModel)
+	}
+	permit, admissionErr := wire.PrepareSocket(ctx, handshake, raw, "ws_steer")
+	if admissionErr != nil {
 		reservation.Release()
+		if e := apiKeyModelRequestError(admissionErr); e != nil {
+			return reject(e.apiErr)
+		}
+		return reject(api.ErrServiceUnavailable)
+	}
+	defer permit.Abort()
+	consume := permit.SocketGate()
+
+	// The binding might have finished or migrated while the database was
+	// deciding. Check it again before touching either layer of the lease.
+	generation := account.GetCredentialGeneration()
+	state.mu.Lock()
+	if state.binding != binding || state.steering.target != target || target.generation != generation ||
+		state.steering.handshake != handshake || state.steering.enforced != permit.Enforced() {
+		state.mu.Unlock()
+		reservation.Release()
+		return reject(api.NewAPIError(api.ErrCodeInvalidRequest, "Steering target changed", api.ErrorTypeInvalidRequest))
+	}
+	if apiErr := state.canSteerLocked(parent.String()); apiErr != nil {
+		state.mu.Unlock()
+		reservation.Release()
+		return reject(apiErr)
+	}
+	var send *QuotaSend
+	sendErr := state.send(raw, func() error {
+		select {
+		case <-state.steering.ownerDone:
+			return QuotaAdmissionDenied("permit_expired")
+		default:
+		}
+		if permit.Enforced() && !SocketQuotaSourceCurrent(account, handshake) {
+			return QuotaAdmissionDenied("credential_changed")
+		}
+		var gateErr error
+		send, gateErr = consume()
+		if gateErr != nil && !IsQuotaAdmissionError(gateErr) {
+			return QuotaAdmissionDenied("permit_expired")
+		}
+		return gateErr
+	})
+	if sendErr != nil {
+		state.mu.Unlock()
+		send.TransportFailure(sendErr)
+		reservation.Release()
+		if IsQuotaAdmissionError(sendErr) {
+			return reject(api.ErrServiceUnavailable)
+		}
 		return reject(api.NewAPIError(api.ErrCodeUpstreamError, "Could not steer the active response", api.ErrorTypeUpstream))
 	}
+	if send != nil && send.capture != nil {
+		send.capture.steerSent, send.capture.steerDone = true, ctx.Done()
+		handedOff = true
+	}
+	state.steering.pending = send
 	state.steering.lease.Parent = strings.Clone(parent.String())
 	state.steering.input = json.RawMessage(input.Raw)
 	state.steering.reservation = reservation
 	state.armSteerTimeoutLocked()
+	state.mu.Unlock()
+	send.ConfirmWrite()
 	return nil
 }
 
@@ -278,6 +362,9 @@ func (s *responsesWSInterruptState) armSteerTimeoutLocked() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if s.steering.timer == timer && s.steering.target != nil {
+			if pending := s.steering.pending; pending != nil && pending.capture != nil {
+				pending.capture.timedOut.Store(true)
+			}
 			s.steering.target.cancel()
 		}
 	})
@@ -300,8 +387,17 @@ func observeWSSteer(ctx context.Context, kind string, frame []byte) ([]byte, ste
 		return frame, progress, nil
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	control := &s.steering
+	// Settlement can synchronously write the ledger. Preserve the original
+	// frame and the active attempt even when Advance installs a successor.
+	active, original := control.active, frame
+	var failed, ended *QuotaSend
+	defer func() {
+		s.mu.Unlock()
+		active.ObserveEvent(original)
+		failed.finish("possible", "failed")
+		ended.Interrupted()
+	}()
 	progress.immediate = kind == "response.created" && control.target != nil && s.send != nil
 	if control.lease.Parent == "" && !strings.HasPrefix(kind, "response.steer.") {
 		return frame, progress, nil
@@ -324,6 +420,7 @@ func observeWSSteer(ctx context.Context, kind string, frame []byte) ([]byte, ste
 		}
 		event := map[string]any{"type": kind, "steer": steer, "sequence_number": gjson.GetBytes(frame, "sequence_number").Int()}
 		if kind == "response.steer.failed" {
+			failed = control.pending
 			code := gjson.GetBytes(frame, "error.code").String()
 			switch code {
 			case "invalid_input", "steering_not_supported", "response_not_found", "too_many_pending_steers":
@@ -343,6 +440,11 @@ func observeWSSteer(ctx context.Context, kind string, frame []byte) ([]byte, ste
 		s.armSteerTimeoutLocked()
 	}
 	if step == wssteer.Successor {
+		ended = control.active
+		control.active, control.pending = control.pending, nil
+		// The created frame already belongs to the successor and can be
+		// the only frame carrying its input usage or actual model.
+		active = control.active
 		input := control.input
 		if text := gjson.ParseBytes(input); text.Type == gjson.String {
 			input, err = json.Marshal([]any{map[string]string{"role": "user", "content": text.String()}})

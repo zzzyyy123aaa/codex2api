@@ -44,6 +44,7 @@ type availabilityHub struct {
 	activeWaves      int
 	pending          bool
 	timer            *time.Timer
+	recheckAt        time.Time
 	timerSequence    uint64
 	done             chan struct{}
 	closed           bool
@@ -248,9 +249,32 @@ func (h *availabilityHub) finish(w *availabilityWaiter, acquired, leave bool, bo
 }
 
 func (h *availabilityHub) armRecheckLocked() {
+	h.armAtLocked(time.Now().Add(availabilityRecheckInterval))
+}
+
+// An earlier credit deadline advances the single hub timer. A drain wave
+// still rotates waiting keys. There is no per-request polling goroutine,
+// and the normal periodic recovery check covers missed notifications.
+func (h *availabilityHub) recheckCredit(at time.Time) {
+	if at.IsZero() {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed || h.count == 0 || h.timer != nil && !at.Before(h.recheckAt) {
+		return
+	}
+	if h.timer != nil {
+		h.timer.Stop()
+	}
+	h.armAtLocked(at)
+}
+
+func (h *availabilityHub) armAtLocked(at time.Time) {
+	h.recheckAt = at
 	h.timerSequence++
 	sequence := h.timerSequence
-	h.timer = time.AfterFunc(availabilityRecheckInterval, func() {
+	h.timer = time.AfterFunc(max(time.Millisecond, time.Until(at)), func() {
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		if h.closed || h.count == 0 || h.timerSequence != sequence {

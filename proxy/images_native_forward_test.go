@@ -2,9 +2,11 @@ package proxy
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -81,6 +83,138 @@ func TestNativeImagesRetryUsesOneTurnAndOnlyOnExplicitRejection(t *testing.T) {
 			for _, log := range logs {
 				if log.IsRetryAttempt != (log.AttemptIndex < int(tc.wantCalls)) {
 					t.Fatalf("wrong retry flag on attempt %d (HTTP %d)", log.AttemptIndex, log.StatusCode)
+				}
+			}
+		})
+	}
+}
+
+type nativeImagePermitBook struct {
+	testPermitBook
+	last database.QuotaCompletion
+}
+
+func (b *nativeImagePermitBook) Settle(ctx context.Context, p database.QuotaPermit, c database.QuotaCompletion) error {
+	b.last = c
+	return b.testPermitBook.Settle(ctx, p, c)
+}
+
+func TestNativeImagesQuotaAdmission(t *testing.T) {
+	t.Setenv("CODEX_DISABLE_GENERATED_ATTESTATION", "true")
+	oldRuntime, oldResin := CurrentRuntimeSettings(), resinCfg.Load()
+	t.Cleanup(func() {
+		ApplyRuntimeSettings(oldRuntime)
+		resinCfg.Store(oldResin)
+	})
+	settings := DefaultRuntimeSettings()
+	settings.CodexImagesNativeEnabled = true
+	ApplyRuntimeSettings(settings)
+	SetResinConfig(&ResinConfig{BaseURL: "http://127.0.0.1:1", PlatformName: "native-quota"})
+	for _, tc := range []struct {
+		mode           string
+		writes, status int
+		result         string
+	}{
+		{"generate", 1, 200, "completed"},
+		{"edit", 1, 200, "completed"},
+		{"429", 2, 200, "completed"},
+		{"401", 1, 401, "http_401"},
+		{"disconnect", 1, 503, "transport_error"},
+		{"truncated", 1, 502, "interrupted"},
+		{"revoke", 0, 503, ""},
+		{"rotate", 0, 503, ""},
+		{"unavailable", 0, 503, ""},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			store := auth.NewStore(nil, nil, &database.SystemSettings{MaxConcurrency: 1, MaxRetries: 2, MaxRateLimitRetries: 2})
+			t.Cleanup(store.Stop)
+			store.SetSchedulerMode(auth.SchedulerModeQuotaPaced)
+			book := &nativeImagePermitBook{testPermitBook: testPermitBook{fail: tc.mode}}
+			var accounts []*auth.Account
+			var ids []string
+			var firstTurn string
+			mock := mockProvider(func(r *http.Request) (*http.Response, error) {
+				book.write(t, r)
+				ids = append(ids, QuotaWriteID(r.Context()))
+				if r.GetBody != nil || r.Header.Get(codexImageTurnHeader) == "" || r.Method != http.MethodPost {
+					t.Fatal("missing image turn identifier or rewindable request")
+				}
+				if len(ids) == 1 {
+					firstTurn = r.Header.Get(codexImageTurnHeader)
+					switch tc.mode {
+					case "disconnect":
+						return nil, io.ErrUnexpectedEOF
+					case "truncated":
+						return providerResponse(200, "application/json", `{"data":[`), nil
+					case "429":
+						return providerResponse(429, "application/json", `{"error":{"message":"refused"}}`), nil
+					case "401":
+						return providerResponse(401, "application/json", `{"error":{"message":"denied"}}`), nil
+					}
+				} else if r.Header.Get(codexImageTurnHeader) != firstTurn {
+					t.Error("retry changed the logical image turn")
+				}
+				return providerResponse(200, "application/json", `{"data":[],"usage":{"input_tokens":7,"output_tokens":8}}`), nil
+			})
+			for i, plan := range []string{"plus", "free"} {
+				a := &auth.Account{DBID: int64(909081 + i), CredentialGeneration: 8, AccountID: "image-test-" + plan, AccessToken: "test-" + plan, PlanType: plan}
+				store.AddAccount(a)
+				accounts = append(accounts, a)
+				key := fmt.Sprintf("resin|%d", a.ID())
+				entry := &poolEntry{client: &http.Client{Transport: mock}}
+				entry.touch()
+				old, loaded := clientPool.Swap(key, entry)
+				t.Cleanup(func() {
+					if loaded {
+						clientPool.Store(key, old)
+					} else {
+						clientPool.Delete(key)
+					}
+				})
+			}
+			if tc.mode == "rotate" {
+				book.hook = func() {
+					accounts[0].Mu().Lock()
+					accounts[0].CredentialGeneration++
+					accounts[0].Mu().Unlock()
+				}
+			}
+			h := NewHandler(store, nil, &config.Config{AllowAnonymousV1: true}, nil)
+			router := gin.New()
+			h.RegisterRoutes(router)
+			path, body := "/v1/images/generations", `{"model":"gpt-image-2","prompt":"draw"}`
+			if tc.mode == "edit" {
+				path, body = "/v1/images/edits", `{"model":"gpt-image-2","images":[{"image_url":"data:image/png;base64,`+tinyPNGBase64+`"}],"prompt":"edit"}`
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			req := httptest.NewRequestWithContext(WithQuotaController(ctx, book, "image"), http.MethodPost, path, strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			book.mu.Lock()
+			defer book.mu.Unlock()
+			if rec.Code != tc.status || book.writes != tc.writes || book.settles != tc.writes || book.settles+book.aborts != len(book.attempts) {
+				t.Fatalf("status=%d writes=%d settlements=%d holds=%d aborted=%d: %s", rec.Code, book.writes, book.settles, len(book.attempts), book.aborts, rec.Body.String())
+			}
+			if tc.writes > 0 {
+				if tc.result == "completed" && (book.last.InputTokens != 7 || book.last.OutputTokens != 8) {
+					t.Fatalf("missing native image usage input=%d output=%d", book.last.InputTokens, book.last.OutputTokens)
+				}
+				first := book.attempts[0]
+				if first.Task != "images" || first.Ref.AccountID != accounts[0].ID() || first.Model != "gpt-image-2" || first.ID != ids[0] || book.state[ids[len(ids)-1]] != tc.result {
+					t.Fatalf("unmatched image turn: task=%s result=%s", first.Task, book.state[ids[len(ids)-1]])
+				}
+				if tc.writes > 1 {
+					second := book.attempts[1]
+					if first.ID == second.ID || first.LogicalID != second.LogicalID || second.Ref.AccountID != accounts[1].ID() || second.ID != ids[1] || book.state[first.ID] != "http_429" {
+						t.Fatal("429 repeated a write ID or changed logical demand")
+					}
+				}
+			}
+			for _, a := range accounts {
+				if a.GetActiveRequests() != 0 {
+					t.Fatal("leaked native Images account")
 				}
 			}
 		})

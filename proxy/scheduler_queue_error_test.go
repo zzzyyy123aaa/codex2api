@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/codex2api/auth"
@@ -238,18 +239,22 @@ func TestSchedulerQueueOverloadResponsesWebSocket(t *testing.T) {
 // TestSchedulerWaitHeartbeatPreservesOneAdmission 断言等待期间心跳按间隔持续写出保活帧，
 // 既保持连接活跃，也不会重复占用队列准入名额或遗留等待者。
 func TestSchedulerWaitHeartbeatPreservesOneAdmission(t *testing.T) {
-	previous := continuousRetryKeepaliveInterval
-	continuousRetryKeepaliveInterval = 5 * time.Millisecond
-	t.Cleanup(func() { continuousRetryKeepaliveInterval = previous })
-	store := auth.NewStore(nil, nil, &database.SystemSettings{MaxConcurrency: 1, FastSchedulerEnabled: true})
-	defer store.Stop()
-	h := &Handler{store: store}
-	keepalive := &recordingContinuousRetryKeepalive{active: true}
-	ctx, cancel := context.WithTimeout(contextWithContinuousRetryKeepalive(keepalive), 35*time.Millisecond)
-	defer cancel()
-	_, _, _, _ = h.waitForRetryAccountAvailableWithGuard(ctx, "", 0, nil, nil, false, auth.SelectionOptions{Policy: auth.DispatchPolicyStandard})
-	m := store.GetSchedulerMetrics()
-	if keepalive.writes < 2 || m.WaitStarted != 1 || m.Waiters != 0 || m.SelectionTotal != 1 {
-		t.Fatalf("heartbeats disturbed queue: writes=%d metrics=%+v", keepalive.writes, m)
-	}
+	// This checks queue ownership across timer ticks. Under -race a single
+	// host scheduling delay can consume the entire 35 ms wait.
+	synctest.Test(t, func(t *testing.T) {
+		previous := continuousRetryKeepaliveInterval
+		continuousRetryKeepaliveInterval = 5 * time.Millisecond
+		t.Cleanup(func() { continuousRetryKeepaliveInterval = previous })
+		store := auth.NewStore(nil, nil, &database.SystemSettings{MaxConcurrency: 1, FastSchedulerEnabled: true})
+		defer store.Stop()
+		h := &Handler{store: store}
+		keepalive := &recordingContinuousRetryKeepalive{active: true}
+		ctx, cancel := context.WithTimeout(contextWithContinuousRetryKeepalive(keepalive), 35*time.Millisecond)
+		defer cancel()
+		_, _, _, _ = h.waitForRetryAccountAvailableWithGuard(ctx, "", 0, nil, nil, false, auth.SelectionOptions{Policy: auth.DispatchPolicyStandard})
+		m := store.GetSchedulerMetrics()
+		if keepalive.writes < 2 || m.WaitStarted != 1 || m.Waiters != 0 || m.SelectionTotal != 1 {
+			t.Fatalf("heartbeats disturbed queue: writes=%d metrics=%+v", keepalive.writes, m)
+		}
+	})
 }

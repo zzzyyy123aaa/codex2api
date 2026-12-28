@@ -24,22 +24,24 @@ type openAIResponsesWSInterrupt struct {
 	steer        wssteer.Lease
 }
 
-func (control *openAIResponsesWSInterrupt) send(ctx context.Context, conn *websocket.Conn, payload []byte) error {
+func (control *openAIResponsesWSInterrupt) send(ctx context.Context, conn *websocket.Conn, payload []byte, gate func() error) error {
 	control.mu.Lock()
 	defer control.mu.Unlock()
 	if control.finished || control.terminalSeen || control.steer.Parent != "" || control.responseID != "" {
 		return ErrResponsesWSInterruptFinished
 	}
 	if gjson.GetBytes(payload, "type").String() == "response.steer" {
-		control.steer.Parent = gjson.GetBytes(payload, "previous_response_id").String()
-		if err := writeOpenAIResponsesWS(ctx, conn, payload); err != nil {
-			_ = conn.Close()
+		if err := writeOpenAIResponsesWS(ctx, conn, payload, gate); err != nil {
+			if !IsQuotaAdmissionError(err) {
+				_ = conn.Close()
+			}
 			return err
 		}
+		control.steer.Parent = gjson.GetBytes(payload, "previous_response_id").String()
 		return nil
 	}
 	control.responseID = gjson.GetBytes(payload, "response_id").String()
-	if err := writeOpenAIResponsesWS(ctx, conn, payload); err != nil {
+	if err := writeOpenAIResponsesWS(ctx, conn, payload, nil); err != nil {
 		control.responseID = ""
 		_ = conn.Close()
 		return err

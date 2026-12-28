@@ -59,6 +59,7 @@ func upstreamErrorConsoleBody(body []byte) string {
 
 // Handler API 路由处理器
 type Handler struct {
+	providerLab     *providerSandbox // Only installed by isolated protocol tests.
 	wsTransports    wsTransportCache
 	store           *auth.Store
 	configKeys      map[string]bool // 配置文件中的静态 key
@@ -1835,6 +1836,7 @@ func populateInternalUsageMetaFromContext(c *gin.Context, input *database.UsageL
 }
 
 func (h *Handler) logUsageForRequest(c *gin.Context, input *database.UsageLogInput) {
+	demandStreamStatus(c, input)
 	applyDaybreakUsageModel(c, input)
 	populateAPIKeyMetaFromContext(c, input)
 	populateInternalUsageMetaFromContext(c, input)
@@ -3901,6 +3903,9 @@ func isRetryableRequestError(err error) bool {
 }
 
 func isRetryableRequestErrorForContext(ctx context.Context, err error, policies ...database.ContinuousRetryPolicy) bool {
+	if QuotaEnforced(ctx) && quotaDemandFrom(ctx).flow.sealed.Load() {
+		return false
+	}
 	if apiKeyModelRequestError(err) != nil {
 		return false
 	}
@@ -4026,6 +4031,15 @@ func (h *Handler) waitBeforeRetryWithBudgetMode(ctx context.Context, retryOrdina
 	if ctx != nil && ctx.Err() != nil {
 		return false
 	}
+	if QuotaEnforced(ctx) {
+		flow := quotaDemandFrom(ctx).flow
+		if flow.cancelled() || flow.sealed.Load() || !time.Now().Before(flow.deadline) {
+			return false
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, flow.deadline)
+		defer cancel()
+	}
 	activateContinuousRetryDeadlineForLimit(ctx, retryLimit)
 	if retryLimit == -1 {
 		for _, resp := range responses {
@@ -4061,6 +4075,9 @@ func (h *Handler) waitBeforeRetryWithBudgetMode(ctx context.Context, retryOrdina
 		if backoff := unlimitedRetryBackoff(retryOrdinal, rand.Float64()); backoff > interval {
 			interval = backoff
 		}
+	}
+	if QuotaEnforced(ctx) && interval >= time.Until(quotaDemandFrom(ctx).flow.deadline) {
+		return false
 	}
 	if retryLimit == -1 && useRequestKeepalive {
 		activateContinuousRetryKeepalive(ctx)
@@ -4266,6 +4283,9 @@ func (h *Handler) Responses(c *gin.Context) {
 	// [OutputGuard 门禁与状态机初始化] 必须在 attempt 循环外初始化一次，
 	// 跨 attempt 继承事件与字节预算，严禁每次 attempt 重建。
 	if outputGuardHTTPGateArmed() && !RequireOutputGuardReadyHTTP(c) {
+		return
+	}
+	if h.handleProvider(c, rawBody, false) {
 		return
 	}
 	reqGuard := newResponsesGuard()
@@ -4520,10 +4540,12 @@ func (h *Handler) Responses(c *gin.Context) {
 	accountFilter = h.applyUpstreamChannelFilterWithGate(c, effectiveModel, accountFilter, rateLimitGate)
 	accountFilter = excludeClaudeAccountsFilter(accountFilter)
 	accountFilter = responseBindingFilter(accountFilter, relayParent, background)
+	resumeFilter := accountFilter
 	if pin != nil {
 		accountFilter = daybreakAccountFilter(c, accountFilter)
 	} else {
 		accountFilter = applyAffinityGroupRouting(c, sessionIdentity, accountFilter)
+		resumeFilter = accountFilter
 		accountFilter = h.applyScopeBudgetFilter(c, accountFilter)
 	}
 	// resolveCompactionAffinity 只在已知来源相互冲突时报错；缓存故障按未知
@@ -4535,6 +4557,7 @@ func (h *Handler) Responses(c *gin.Context) {
 	}
 	if compactionAffinity.Known {
 		accountFilter = compactionDomainFilter(compactionAffinity.CompatibilityDomain, accountFilter)
+		resumeFilter = compactionDomainFilter(compactionAffinity.CompatibilityDomain, resumeFilter)
 		c.Request = c.Request.WithContext(withCompactionAffinity(c.Request.Context(), compactionAffinity))
 	}
 	// scope 并发位在选中账号后才能占，请求退出时统一释放（issue #439 v2）。
@@ -4554,6 +4577,7 @@ func (h *Handler) Responses(c *gin.Context) {
 	var lastBody []byte
 	var lastRetryAfter string
 	retryExclusions := newRetryAccountExclusions()
+	var recovery codexAuthRetry
 	var wsHTTPFallback websocketHTTPFallbackState
 	wsTurn := h.newWSTransportTurn(sessionIdentity, apiKeyID, downstreamAuthorizationHeader(c.Request), "", maxRetries, continuousRetryPolicy)
 	invalidEncryptedContentRetried := false
@@ -4578,10 +4602,21 @@ func (h *Handler) Responses(c *gin.Context) {
 	// 硬排除 Antigravity 账号，此时不带渠道，避免 Antigravity 渠道 Key 对 Codex relay
 	// 候选套用加权避险；普通 Responses 请求的候选池仍可能含 Antigravity 账号，保持渠道。
 	selectionOpts := selectionOptionsForCandidatePool(c, effectiveModel, dispatchPolicy, nativeRemoteCompactionV2)
+	demandOwner := turnAccountID
+	if parent != nil {
+		demandOwner = parent.accountID
+	}
+	h.recordRoutedArrival(c, sessionIdentity, "responses", effectiveModel, reasoningEffort, len(rawBody), responseDemandRoute(relayParent, demandOwner))
+	defer finishHTTPDemand(c)
+	defer releaseQuotaSelection(c.Request.Context())
 	var affinityGuard auth.SessionAffinityGuard
 	var selectionErr error
 	grokQualityAttempts := 0
+	if !recovery.warm(c, h, pin, affinityKey, apiKeyID, accountFilter, dispatchPolicy) {
+		return
+	}
 	for attempt := 0; ; attempt++ {
+		recovery.fenced401 = false
 		account, stickyProxyURL, retainedHTTPFallback := wsHTTPFallback.Take()
 		if !retainedHTTPFallback && pin != nil {
 			// stickyProxyURL stays empty: the account's own proxy policy picks the route.
@@ -4589,7 +4624,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			account = pin.next(c, h.store, accountFilter, retryExclusions)
 		} else if !retainedHTTPFallback {
 			quotaAffinityReleased := false
-			if turnContinuationPinned {
+			if turnContinuationPinned && !QuotaEnforced(c.Request.Context()) {
 				if blocked := h.quotaBlockedContinuationAccountState(turnAccountID); blocked.account != nil && !blocked.shouldHoldForTransientRecovery(retryExclusions.ForSelection()) {
 					if continuationUnavailable {
 						contextErr := responsesWSContextUnavailable(continuationStatus, continuationReason)
@@ -4620,6 +4655,7 @@ func (h *Handler) Responses(c *gin.Context) {
 					if compactionCount > 0 && !compactionAffinity.Known && failoverDomain != "" {
 						// Provenance 过期或未命中时仍须把切号候选约束在与原账号相同的兼容域内，防止跨域发送加密 compaction。
 						accountFilter = compactionDomainFilter(failoverDomain, accountFilter)
+						resumeFilter = compactionDomainFilter(failoverDomain, resumeFilter)
 					}
 					rawBody = replayRaw
 					codexBody, _ = sjson.DeleteBytes(codexBody, "client_metadata.x-codex-turn-state")
@@ -4634,11 +4670,13 @@ func (h *Handler) Responses(c *gin.Context) {
 			}
 			affinityGuard = auth.SessionAffinityGuard{}
 			if attempt == 0 && compactionAffinity.Known && !turnContinuationPinned {
-				account = h.store.TakePreferredAccountWithDispatch(compactionAffinity.PreferredAccountID, apiKeyID, retryExclusions.ForSelection(), accountFilter, dispatchPolicy)
+				account = takeQuotaPreferred(c.Request.Context(), h.store, compactionAffinity.PreferredAccountID, apiKeyID, retryExclusions.ForSelection(), accountFilter, dispatchPolicy)
 			}
 			if account != nil {
 				stickyProxyURL = account.GetProxyURL()
 			} else if continuationUnavailable && !relayContinuationAttempted {
+				releaseQuotaSelection(c.Request.Context())
+				selectionOpts.Quota = selectionQuota(c.Request.Context())
 				account, stickyProxyURL, affinityGuard = h.nextAccountForSessionWithDispatchGuard(affinityKey, apiKeyID, retryExclusions.ForSelection(), accountFilter, selectionOpts)
 			} else if turnContinuationPinned {
 				// 续链重试同样传 SelectionOptions，避免重试把选号上下文丢掉。
@@ -5005,7 +5043,7 @@ func (h *Handler) Responses(c *gin.Context) {
 					}
 				}
 
-				if !invalidEncryptedContentRetried && isInvalidEncryptedContentError(resp.StatusCode, errBody) && len(grokCompactionDigestsForAccount(upstreamCtx, account)) == 0 {
+				if !QuotaEnforced(c.Request.Context()) && !invalidEncryptedContentRetried && isInvalidEncryptedContentError(resp.StatusCode, errBody) && len(grokCompactionDigestsForAccount(upstreamCtx, account)) == 0 {
 					strippedRawBody, rawChanged := stripInvalidEncryptedContentFromResponsesBody(rawBody)
 					strippedCodexBody, codexChanged := stripInvalidEncryptedContentFromResponsesBody(codexBody)
 					if rawChanged || codexChanged {
@@ -5044,7 +5082,7 @@ func (h *Handler) Responses(c *gin.Context) {
 					decision = h.applyCooldownForModel(account, resp.StatusCode, errBody, resp, attemptEffectiveModel)
 				}
 				logAntigravityRateLimitDiagnostics("/v1/responses", attempt+1, account, logModel, attemptEffectiveModel, resp.StatusCode, errBody, resp, decision)
-				shouldRetry := !antigravityRequestRefused && shouldRetryHTTPStatus(resp.StatusCode, errBody, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, continuousRetryPolicy)
+				shouldRetry := quotaHTTPRetryAllowed(c, resp.StatusCode) && !antigravityRequestRefused && shouldRetryHTTPStatus(resp.StatusCode, errBody, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, continuousRetryPolicy)
 				usageTiers := resolveUsageServiceTiers("", serviceTier)
 				h.logUsageForRequest(c, &database.UsageLogInput{
 					AccountID:              account.ID(),
@@ -5132,7 +5170,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				stopTTFTGuard()
 				resp.Body.Close()
 				downstreamWrote := streamAttempt.downstreamWrote(wroteAnyBody)
-				if shouldTransparentRetryStreamWithBudgets(outcome, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, downstreamWrote, c.Request.Context().Err(), nil, continuousRetryPolicy) {
+				if !QuotaEnforced(c.Request.Context()) && shouldTransparentRetryStreamWithBudgets(outcome, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, downstreamWrote, c.Request.Context().Err(), nil, continuousRetryPolicy) {
 					rememberContinuousRetryStreamFailure(c.Request.Context(), outcome, outcome.failurePayload)
 					_ = streamAttempt.Close()
 					h.reportStreamOutcomeFailure(account, outcome, time.Duration(totalDuration)*time.Millisecond)
@@ -5320,7 +5358,7 @@ func (h *Handler) Responses(c *gin.Context) {
 							log.Print("无法保存持续模式响应绑定")
 						}
 					}
-					ApplyCodexUsageEventFrame(h.store, account, eventType, parsed, time.Now())
+					applyQuotaUsageFrame(h.store, account, eventType, parsed, time.Now(), resp)
 					ttftGuard.MarkProgress(eventType)
 					isFirstToken := isLooseFirstTokenResult(parsed)
 					if isFirstToken {
@@ -5544,7 +5582,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				wsHTTPFallback.LogHTTPAttemptCompletion("/v1/responses", account.ID(), attempt+1, totalDuration, firstTokenMs, outcome.logStatusCode)
 			}
 			downstreamWrote := streamAttempt.downstreamWrote(wroteAnyBody)
-			if shouldTransparentRetryStreamWithBudgets(outcome, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, downstreamWrote, c.Request.Context().Err(), writeErr, continuousRetryPolicy) {
+			if !QuotaEnforced(c.Request.Context()) && shouldTransparentRetryStreamWithBudgets(outcome, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, downstreamWrote, c.Request.Context().Err(), writeErr, continuousRetryPolicy) {
 				rememberContinuousRetryStreamFailure(c.Request.Context(), outcome, terminalFailurePayload)
 				_ = streamAttempt.Close()
 				clearNewAPIUpstreamCyberPolicyDecision(c)
@@ -5774,9 +5812,13 @@ func (h *Handler) Responses(c *gin.Context) {
 		// 换号后剥离旧账号铸造的 turn-state 回带,防止跨账号矛盾信号打到上游。
 		upstreamCtx = WithCodexTurnStateAffinityKey(upstreamCtx, affinityKey)
 		guardCodexTurnStateEcho(affinityKey, account, downstreamHeaders)
-		resp, reqErr := executeHTTPWithContinuousRetryKeepalive(upstreamCtx, func() (*http.Response, error) {
-			return ExecuteRequest(wsTurn.withGeneration(upstreamCtx), account, upstreamBody, upstreamSessionID, proxyURL, apiKey, deviceCfg, downstreamHeaders, useWebsocket)
+		resp, reqErr := recovery.execute(c, upstreamCtx, h.store, account, apiKeyID, resumeFilter, useWebsocket, func(credential *auth.CodexCredential) (*http.Response, error) {
+			return executeCodexRequest(wsTurn.withGeneration(upstreamCtx), account, upstreamBody, upstreamSessionID, proxyURL, apiKey, deviceCfg, downstreamHeaders, credential, useWebsocket)
 		})
+		if stopCodexAuthWait(c, h.store, account, reqErr, false) {
+			ttftGuard.Stop()
+			return
+		}
 		durationMs := int(time.Since(start).Milliseconds())
 
 		if reqErr != nil {
@@ -5884,7 +5926,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			}
 			accountReleasedForOverflow := false
 
-			if persistentOwner == "" && !invalidEncryptedContentRetried && isInvalidEncryptedContentError(resp.StatusCode, errBody) {
+			if !QuotaEnforced(c.Request.Context()) && persistentOwner == "" && !invalidEncryptedContentRetried && isInvalidEncryptedContentError(resp.StatusCode, errBody) {
 				strippedRawBody, rawChanged := stripInvalidEncryptedContentFromResponsesBody(rawBody)
 				strippedCodexBody, codexChanged := stripInvalidEncryptedContentFromResponsesBody(codexBody)
 				if rawChanged || codexChanged {
@@ -5905,7 +5947,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			}
 
 			// 上下文超窗 + Key 开启自动压缩：摘要旧轮次后同参重试一次 (issue #415)
-			if overflowCompactEnabled && !overflowCompactRetried &&
+			if !QuotaEnforced(c.Request.Context()) && overflowCompactEnabled && !overflowCompactRetried &&
 				resp.StatusCode == http.StatusBadRequest && isContextLengthExceededBody(errBody) {
 				// 摘要请求需要沿用同一 Key 的路由/预算，但不能与父请求同时占住
 				// 当前账号或 scope 并发位，否则单账号池会发生自锁。
@@ -5921,10 +5963,12 @@ func (h *Handler) Responses(c *gin.Context) {
 				}
 			}
 
-			if kind := classifyHTTPFailure(resp.StatusCode, errBody); kind != "" {
+			if kind := classifyHTTPFailure(resp.StatusCode, errBody); kind != "" && !recovery.fenced401 {
 				h.store.ReportRequestFailure(account, kind, time.Duration(durationMs)*time.Millisecond)
 			}
-			SyncCodexUsageState(h.store, account, resp)
+			if !recovery.fenced401 {
+				SyncCodexUsageState(h.store, account, resp)
+			}
 			if !accountReleasedForOverflow {
 				h.store.Release(account)
 			}
@@ -5937,8 +5981,11 @@ func (h *Handler) Responses(c *gin.Context) {
 				Transport: upstreamPromptPolicyTransport(isStream, useWebsocket), StatusCode: resp.StatusCode,
 				AccountID: account.ID(), AttemptIndex: attempt + 1,
 			}))
-			decision := h.applyCooldownForModel(account, resp.StatusCode, errBody, resp, effectiveModel)
-			shouldRetry := shouldRetryHTTPStatus(resp.StatusCode, errBody, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, continuousRetryPolicy)
+			var decision codex429Decision
+			if !recovery.fenced401 {
+				decision = h.applyCooldownForModel(account, resp.StatusCode, errBody, resp, effectiveModel)
+			}
+			shouldRetry := quotaHTTPRetryAllowed(c, resp.StatusCode) && shouldRetryHTTPStatus(resp.StatusCode, errBody, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, continuousRetryPolicy)
 			usageTiers := resolveUsageServiceTiers("", serviceTier)
 			h.logUsageForRequest(c, &database.UsageLogInput{
 				AccountID:              account.ID(),
@@ -6125,7 +6172,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				}
 				parsed := gjson.ParseBytes(data)
 				eventType := normalizedUpstreamSSEEventType(sseEvent, data)
-				ApplyCodexUsageEventFrame(h.store, account, eventType, parsed, time.Now())
+				applyQuotaUsageFrame(h.store, account, eventType, parsed, time.Now(), resp)
 
 				// TTFT: 记录第一个实际内容事件的时间
 				ttftGuard.MarkProgress(eventType)
@@ -6394,7 +6441,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				}
 				parsed := gjson.ParseBytes(data)
 				eventType := normalizedUpstreamSSEEventType(sseEvent, data)
-				ApplyCodexUsageEventFrame(h.store, account, eventType, parsed, time.Now())
+				applyQuotaUsageFrame(h.store, account, eventType, parsed, time.Now(), resp)
 				if eventType == "error" {
 					terminalFailurePayload = terminalUpstreamErrorPayload(data)
 					gotTerminal = true
@@ -6507,7 +6554,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			wsHTTPFallback.Retain(account, proxyURL, time.Since(start), reason)
 			continue
 		}
-		if shouldFallbackWebsocketMessageTooBigToHTTP(outcome, useWebsocket, downstreamWrote, c.Request.Context().Err(), writeErr) {
+		if !QuotaEnforced(c.Request.Context()) && shouldFallbackWebsocketMessageTooBigToHTTP(outcome, useWebsocket, downstreamWrote, c.Request.Context().Err(), writeErr) {
 			_ = streamAttempt.Close()
 			wsElapsed := time.Since(start)
 			resp.Body.Close()
@@ -6516,7 +6563,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			log.Printf("上游 WebSocket 1009，首包前保留账号租约并降级 HTTP (fallback_id=%s, source=%s, attempt=%d, account=%d, endpoint=/v1/responses, ws_elapsed_ms=%d): %s", wsHTTPFallback.ID(), wsHTTPFallback.Source(), attempt+1, account.ID(), wsElapsed.Milliseconds(), outcome.failureMessage)
 			continue
 		}
-		if shouldTransparentRetryStreamWithBudgets(outcome, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, downstreamWrote, c.Request.Context().Err(), writeErr, continuousRetryPolicy) {
+		if !QuotaEnforced(c.Request.Context()) && shouldTransparentRetryStreamWithBudgets(outcome, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, downstreamWrote, c.Request.Context().Err(), writeErr, continuousRetryPolicy) {
 			rememberContinuousRetryStreamFailure(c.Request.Context(), outcome, terminalFailurePayload)
 			_ = streamAttempt.Close()
 			clearNewAPIUpstreamCyberPolicyDecision(c)
@@ -6597,7 +6644,7 @@ func (h *Handler) Responses(c *gin.Context) {
 		accountReleasedForOverflow := false
 		// 流内报上下文超窗（HTTP SSE 与 WS 上游同路径）+ Key 开启自动压缩：
 		// 未向下游写过任何字节时，摘要旧轮次后同参重试一次 (issue #415)。
-		if !outcome.terminalLocal && overflowCompactEnabled && !overflowCompactRetried && !downstreamWrote &&
+		if !QuotaEnforced(c.Request.Context()) && !outcome.terminalLocal && overflowCompactEnabled && !overflowCompactRetried && !downstreamWrote &&
 			(!isStream || abortedForHTTPError) &&
 			isContextLengthExceededFailedPayload(terminalFailurePayload) {
 			resp.Body.Close()
@@ -6751,6 +6798,10 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 	rawBody, err := readRawRequestBody(c)
 	if err != nil {
 		api.SendError(c, api.NewAPIError(api.ErrCodeInvalidRequest, "Failed to read request body", api.ErrorTypeInvalidRequest))
+		return
+	}
+	if h.store.ProviderPreviewEnabled() && containsProviderModel(rawBody) {
+		providerReject(c, auth.ErrProviderCapability)
 		return
 	}
 	if rejectDuplicateJSONField(c, rawBody, "background") || rejectDuplicateJSONField(c, rawBody, "previous_response_id") || !h.allowBackgroundResponse(c, rawBody, true) || rejectDuplicateJSONField(c, rawBody, "input") {
@@ -6917,18 +6968,23 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 	// Antigravity 账号，因此不带渠道：Antigravity 渠道 Key 在这里也不该对 Codex relay
 	// 候选套用加权避险。
 	selectionOpts := selectionOptionsForCandidatePool(c, effectiveModel, dispatchPolicy, true)
+	h.recordRoutedArrival(c, sessionIdentity, "compact", effectiveModel, reasoningEffort, len(rawBody), responseDemandRoute(relayParent, 0))
+	defer finishHTTPDemand(c)
+	defer releaseQuotaSelection(c.Request.Context())
 	for attempt := 0; ; attempt++ {
 		var account *auth.Account
 		var stickyProxyURL string
 		var affinityGuard auth.SessionAffinityGuard
 		var selectionErr error
 		if attempt == 0 && compactionAffinity.Known {
-			account = h.store.TakePreferredAccountWithDispatch(compactionAffinity.PreferredAccountID, apiKeyID, retryExclusions.ForSelection(), accountFilter, dispatchPolicy)
+			account = takeQuotaPreferred(c.Request.Context(), h.store, compactionAffinity.PreferredAccountID, apiKeyID, retryExclusions.ForSelection(), accountFilter, dispatchPolicy)
 			if account != nil {
 				stickyProxyURL = account.GetProxyURL()
 			}
 		}
 		if account == nil {
+			releaseQuotaSelection(c.Request.Context())
+			selectionOpts.Quota = selectionQuota(c.Request.Context())
 			account, stickyProxyURL, affinityGuard = h.nextAccountForSessionWithDispatchGuard(affinityKey, apiKeyID, retryExclusions.ForSelection(), accountFilter, selectionOpts)
 		}
 		if account == nil {
@@ -7072,7 +7128,7 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 					return
 				}
 
-				if !invalidEncryptedContentRetried && isInvalidEncryptedContentError(resp.StatusCode, errBody) {
+				if !QuotaEnforced(c.Request.Context()) && !invalidEncryptedContentRetried && isInvalidEncryptedContentError(resp.StatusCode, errBody) {
 					strippedRawBody, rawChanged := stripInvalidEncryptedContentFromResponsesBody(rawBody)
 					strippedCodexBody, codexChanged := stripInvalidEncryptedContentFromResponsesBody(codexBody)
 					if rawChanged || codexChanged {
@@ -7104,7 +7160,7 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 					Transport: "http", StatusCode: resp.StatusCode, AccountID: account.ID(), AttemptIndex: attempt + 1,
 				}))
 				decision := h.applyCooldownForModel(account, resp.StatusCode, errBody, resp, attemptEffectiveModel)
-				shouldRetry := shouldRetryHTTPStatus(resp.StatusCode, errBody, &generalRetries, &rateLimitRetries, maxRetries, effectiveRateLimitRetries, continuousRetryPolicy)
+				shouldRetry := quotaHTTPRetryAllowed(c, resp.StatusCode) && shouldRetryHTTPStatus(resp.StatusCode, errBody, &generalRetries, &rateLimitRetries, maxRetries, effectiveRateLimitRetries, continuousRetryPolicy)
 				usageTiers := resolveUsageServiceTiers("", serviceTier)
 				h.logUsageForRequest(c, &database.UsageLogInput{
 					AccountID:              account.ID(),
@@ -7162,7 +7218,7 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 				if !retryable && c.Request.Context().Err() != nil {
 					return
 				}
-				shouldRetry := retryable && shouldRetryRequestError(readErr, &generalRetries, maxRetries, continuousRetryPolicy)
+				shouldRetry := !QuotaEnforced(c.Request.Context()) && retryable && shouldRetryRequestError(readErr, &generalRetries, maxRetries, continuousRetryPolicy)
 				usageTiers := resolveUsageServiceTiers("", serviceTier)
 				h.logUsageForRequest(c, &database.UsageLogInput{
 					AccountID:            account.ID(),
@@ -7323,7 +7379,7 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 				return
 			}
 
-			if !invalidEncryptedContentRetried && isInvalidEncryptedContentError(resp.StatusCode, errBody) {
+			if !QuotaEnforced(c.Request.Context()) && !invalidEncryptedContentRetried && isInvalidEncryptedContentError(resp.StatusCode, errBody) {
 				strippedRawBody, rawChanged := stripInvalidEncryptedContentFromResponsesBody(rawBody)
 				strippedCodexBody, codexChanged := stripInvalidEncryptedContentFromResponsesBody(codexBody)
 				if rawChanged || codexChanged {
@@ -7356,7 +7412,7 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 				Transport: "http", StatusCode: resp.StatusCode, AccountID: account.ID(), AttemptIndex: attempt + 1,
 			}))
 			decision := h.applyCooldownForModel(account, resp.StatusCode, errBody, resp, effectiveModel)
-			shouldRetry := shouldRetryHTTPStatus(resp.StatusCode, errBody, &generalRetries, &rateLimitRetries, maxRetries, effectiveRateLimitRetries, continuousRetryPolicy)
+			shouldRetry := quotaHTTPRetryAllowed(c, resp.StatusCode) && shouldRetryHTTPStatus(resp.StatusCode, errBody, &generalRetries, &rateLimitRetries, maxRetries, effectiveRateLimitRetries, continuousRetryPolicy)
 			usageTiers := resolveUsageServiceTiers("", serviceTier)
 			h.logUsageForRequest(c, &database.UsageLogInput{
 				AccountID:              account.ID(),
@@ -7423,7 +7479,7 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 			if !retryable && c.Request.Context().Err() != nil {
 				return
 			}
-			shouldRetry := retryable && shouldRetryRequestError(readErr, &generalRetries, maxRetries, continuousRetryPolicy)
+			shouldRetry := !QuotaEnforced(c.Request.Context()) && retryable && shouldRetryRequestError(readErr, &generalRetries, maxRetries, continuousRetryPolicy)
 			usageTiers := resolveUsageServiceTiers("", serviceTier)
 			h.logUsageForRequest(c, &database.UsageLogInput{
 				AccountID:            account.ID(),
@@ -7468,7 +7524,7 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 			failStatus := failureOutcome.logStatusCode
 			errBody := responseFailedErrorBody(compactFailedPayload)
 
-			if !invalidEncryptedContentRetried && isInvalidEncryptedContentError(failStatus, errBody) {
+			if !QuotaEnforced(c.Request.Context()) && !invalidEncryptedContentRetried && isInvalidEncryptedContentError(failStatus, errBody) {
 				strippedRawBody, rawChanged := stripInvalidEncryptedContentFromResponsesBody(rawBody)
 				strippedCodexBody, codexChanged := stripInvalidEncryptedContentFromResponsesBody(codexBody)
 				if rawChanged || codexChanged {
@@ -7507,7 +7563,7 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 			selectedContinuousFailure := continuousRetryStreamSelected(failureOutcome, compactFailedPayload, eventType, continuousPolicy)
 			shouldRetry := false
 			if selectedContinuousFailure {
-				shouldRetry = shouldTransparentRetryStreamEventWithBudgets(
+				shouldRetry = !QuotaEnforced(c.Request.Context()) && shouldTransparentRetryStreamEventWithBudgets(
 					failureOutcome,
 					eventType,
 					&generalRetries,
@@ -7520,7 +7576,7 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 					continuousPolicy,
 				)
 			} else {
-				shouldRetry = shouldRetryHTTPStatus(failStatus, errBody, &generalRetries, &rateLimitRetries, maxRetries, effectiveRateLimitRetries, continuousPolicy)
+				shouldRetry = !QuotaEnforced(c.Request.Context()) && shouldRetryHTTPStatus(failStatus, errBody, &generalRetries, &rateLimitRetries, maxRetries, effectiveRateLimitRetries, continuousPolicy)
 			}
 			if shouldRetry {
 				if selectedContinuousFailure {
@@ -7699,6 +7755,9 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 	if rejectExcessiveJSONArray(c, rawBody, "messages", maxChatCompletionMessages) {
 		return
 	}
+	if h.handleProvider(c, rawBody, true) {
+		return
+	}
 	h.capturePromptRequestIngress(c, rawBody)
 
 	// Use the same registry snapshot for validation, tier conflicts and dispatch.
@@ -7825,6 +7884,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 	accountFilter = googleInteractionsChatTierFilter(c, effectiveModel, codexBody, accountFilter)
 	accountFilter = h.applyUpstreamChannelFilterWithGate(c, effectiveModel, accountFilter, rateLimitGate)
 	accountFilter = excludeClaudeAccountsFilter(accountFilter)
+	resumeFilter := accountFilter
 	if pin != nil {
 		accountFilter = daybreakAccountFilter(c, accountFilter)
 	} else {
@@ -7841,6 +7901,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 	sessionIdentity := resolveRequestSessionIdentity(c.Request.Header, codexBody)
 	if pin == nil {
 		accountFilter = applyAffinityGroupRouting(c, sessionIdentity, accountFilter)
+		resumeFilter = applyAffinityGroupRouting(c, sessionIdentity, resumeFilter)
 	}
 	apiKeyID := requestAPIKeyID(c)
 	affinityKey := sessionAffinityKey(sessionIdentity.affinityID, apiKeyID)
@@ -7853,6 +7914,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 	var lastStatusCode int
 	var lastBody []byte
 	retryExclusions := newRetryAccountExclusions()
+	var recovery codexAuthRetry
 	var wsHTTPFallback websocketHTTPFallbackState
 	wsTurn := h.newWSTransportTurn(sessionIdentity, apiKeyID, downstreamAuthorizationHeader(c.Request), "", maxRetries, continuousRetryPolicy)
 	antigravityRefreshRetried := map[int64]bool{}
@@ -7870,10 +7932,17 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 	capacityShedRetries := map[int64]int{}
 	dispatchPolicy := dispatchPolicyForModel(effectiveModel)
 	selectionOpts := selectionOptionsForRequest(c, effectiveModel, dispatchPolicy)
+	h.recordRoutedArrival(c, sessionIdentity, "chat", effectiveModel, reasoningEffort, len(rawBody))
+	defer finishHTTPDemand(c)
+	defer releaseQuotaSelection(c.Request.Context())
 	var affinityGuard auth.SessionAffinityGuard
 	var selectionErr error
 	grokQualityAttempts := 0
+	if !recovery.warm(c, h, pin, affinityKey, apiKeyID, accountFilter, dispatchPolicy) {
+		return
+	}
 	for attempt := 0; ; attempt++ {
+		recovery.fenced401 = false
 		account, stickyProxyURL, retainedHTTPFallback := wsHTTPFallback.Take()
 		if !retainedHTTPFallback && pin != nil {
 			// stickyProxyURL stays empty: the account's own proxy policy picks the route.
@@ -8071,9 +8140,13 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			}
 			upstreamCtx = WithCodexTurnStateAffinityKey(upstreamCtx, affinityKey)
 			guardCodexTurnStateEcho(affinityKey, account, downstreamHeaders)
-			resp, reqErr = executeHTTPWithContinuousRetryKeepalive(upstreamCtx, func() (*http.Response, error) {
-				return ExecuteRequest(wsTurn.withGeneration(upstreamCtx), account, upstreamBody, upstreamSessionID, proxyURL, apiKey, deviceCfg, downstreamHeaders, useWebsocket)
+			resp, reqErr = recovery.execute(c, upstreamCtx, h.store, account, apiKeyID, resumeFilter, useWebsocket, func(credential *auth.CodexCredential) (*http.Response, error) {
+				return executeCodexRequest(wsTurn.withGeneration(upstreamCtx), account, upstreamBody, upstreamSessionID, proxyURL, apiKey, deviceCfg, downstreamHeaders, credential, useWebsocket)
 			})
+			if stopCodexAuthWait(c, h.store, account, reqErr, true) {
+				ttftGuard.Stop()
+				return
+			}
 		}
 		durationMs := int(time.Since(start).Milliseconds())
 
@@ -8198,10 +8271,12 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 				}
 			}
 			antigravityRequestRefused := antigravityBareRefusals.Observe(account, resp.StatusCode, errBody, resp)
-			if kind := classifyHTTPFailure(resp.StatusCode, errBody); kind != "" && !antigravityRequestRefused && !antigravityNonPenalizingUpstreamFailure(account, resp.StatusCode, errBody) {
+			if kind := classifyHTTPFailure(resp.StatusCode, errBody); kind != "" && !recovery.fenced401 && !antigravityRequestRefused && !antigravityNonPenalizingUpstreamFailure(account, resp.StatusCode, errBody) {
 				h.store.ReportRequestFailure(account, kind, time.Duration(durationMs)*time.Millisecond)
 			}
-			SyncCodexUsageState(h.store, account, resp)
+			if !recovery.fenced401 {
+				SyncCodexUsageState(h.store, account, resp)
+			}
 			h.store.Release(account)
 			h.store.UnbindSessionAffinity(affinityKey, account.ID())
 			retryExclusions.MarkHTTPFailure(account.ID(), resp.StatusCode, errBody, maxRetries, attemptMaxRateLimitRetries, continuousRetryPolicy)
@@ -8213,11 +8288,11 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 				AccountID: account.ID(), AttemptIndex: attempt + 1,
 			}))
 			var decision codex429Decision
-			if !antigravityRequestRefused {
+			if !antigravityRequestRefused && !recovery.fenced401 {
 				decision = h.applyCooldownForModel(account, resp.StatusCode, errBody, resp, attemptEffectiveModel)
 			}
 			logAntigravityRateLimitDiagnostics("/v1/chat/completions", attempt+1, account, logModel, attemptEffectiveModel, resp.StatusCode, errBody, resp, decision)
-			shouldRetry := !antigravityRequestRefused && shouldRetryHTTPStatus(resp.StatusCode, errBody, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, continuousRetryPolicy)
+			shouldRetry := quotaHTTPRetryAllowed(c, resp.StatusCode) && !antigravityRequestRefused && shouldRetryHTTPStatus(resp.StatusCode, errBody, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, continuousRetryPolicy)
 			usageTiers := resolveUsageServiceTiers("", serviceTier)
 			h.logUsageForRequest(c, &database.UsageLogInput{
 				AccountID:              account.ID(),
@@ -8294,7 +8369,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			ttftGuard.Stop()
 			resp.Body.Close()
 			downstreamWrote := streamAttempt.downstreamWrote(wroteAnyBody)
-			if shouldTransparentRetryStreamWithBudgets(outcome, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, downstreamWrote, c.Request.Context().Err(), nil, continuousRetryPolicy) {
+			if !QuotaEnforced(c.Request.Context()) && shouldTransparentRetryStreamWithBudgets(outcome, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, downstreamWrote, c.Request.Context().Err(), nil, continuousRetryPolicy) {
 				rememberContinuousRetryStreamFailure(c.Request.Context(), outcome, outcome.failurePayload)
 				_ = streamAttempt.Close()
 				h.reportStreamOutcomeFailure(account, outcome, time.Duration(totalDuration)*time.Millisecond)
@@ -8448,7 +8523,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 					_ = SendDownstreamGuardTerminalHTTP(c, nil, &clientGone, "chat", reqGuard.TrippedReason())
 					return false
 				}
-				ApplyCodexUsageEventFrame(h.store, account, eventType, parsed, time.Now())
+				applyQuotaUsageFrame(h.store, account, eventType, parsed, time.Now(), resp)
 				if eventType == "response.failed" {
 					statusCode := classifyResponseFailedOutcome(data).logStatusCode
 					var incidentID string
@@ -8628,7 +8703,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 					return false
 				}
 				outputCollector.Add(data)
-				ApplyCodexUsageEventFrame(h.store, account, eventType, parsed, time.Now())
+				applyQuotaUsageFrame(h.store, account, eventType, parsed, time.Now(), resp)
 				ttftGuard.MarkProgress(eventType)
 				isFirstToken := isLooseFirstTokenResult(parsed)
 				if isFirstToken {
@@ -8733,7 +8808,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			wsHTTPFallback.Retain(account, proxyURL, time.Since(start), reason)
 			continue
 		}
-		if shouldFallbackWebsocketMessageTooBigToHTTP(outcome, useWebsocket, downstreamWrote, c.Request.Context().Err(), writeErr) && !account.OpenAIResponsesUsesUpstreamWebsocket() {
+		if !QuotaEnforced(c.Request.Context()) && shouldFallbackWebsocketMessageTooBigToHTTP(outcome, useWebsocket, downstreamWrote, c.Request.Context().Err(), writeErr) && !account.OpenAIResponsesUsesUpstreamWebsocket() {
 			_ = streamAttempt.Close()
 			wsElapsed := time.Since(start)
 			resp.Body.Close()
@@ -8742,7 +8817,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			log.Printf("上游 WebSocket 1009，首包前保留账号租约并降级 HTTP (fallback_id=%s, source=%s, attempt=%d, account=%d, endpoint=/v1/chat/completions, ws_elapsed_ms=%d): %s", wsHTTPFallback.ID(), wsHTTPFallback.Source(), attempt+1, account.ID(), wsElapsed.Milliseconds(), outcome.failureMessage)
 			continue
 		}
-		if shouldTransparentRetryStreamWithBudgets(outcome, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, downstreamWrote, c.Request.Context().Err(), writeErr, continuousRetryPolicy) {
+		if !QuotaEnforced(c.Request.Context()) && shouldTransparentRetryStreamWithBudgets(outcome, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, downstreamWrote, c.Request.Context().Err(), writeErr, continuousRetryPolicy) {
 			rememberContinuousRetryStreamFailure(c.Request.Context(), outcome, terminalFailurePayload)
 			_ = streamAttempt.Close()
 			clearNewAPIUpstreamCyberPolicyDecision(c)
@@ -9431,6 +9506,9 @@ func Apply429Cooldown(store *auth.Store, account *auth.Account, body []byte, res
 		return decision
 	}
 	decision := classify429RateLimit(account, body, resp, time.Now(), model)
+	if store.QuotaPaced() && account != nil {
+		recordQuotaRateLimit(store, account.ID(), resp, decision)
+	}
 	if store == nil || account == nil {
 		return decision
 	}
@@ -9694,6 +9772,9 @@ func SyncCodexUsageState(store *auth.Store, account *auth.Account, resp *http.Re
 }
 
 type codexUsageSyncOptions struct {
+	// Internal transport tag, never supplied by downstream headers.
+	quotaSource string
+	quotaRef    database.QuotaRef
 	// persistUsageSnapshot=false keeps the in-memory/scheduler update but skips
 	// the DB write. WS frames use this for throttled persistence.
 	persistUsageSnapshot bool
@@ -9720,6 +9801,15 @@ func syncCodexUsageState(store *auth.Store, account *auth.Account, resp *http.Re
 	result := CodexUsageSyncResult{}
 	if account == nil || resp == nil {
 		return result
+	}
+	if store.QuotaPaced() {
+		ref := opts.quotaRef
+		if sent, ok := quotaSentRef(resp); ok {
+			ref = sent
+		}
+		if staleQuotaFeedback(store, account, ref) {
+			return result
+		}
 	}
 	if observedAt.IsZero() {
 		observedAt = time.Now()
@@ -9824,6 +9914,9 @@ func syncCodexUsageState(store *auth.Store, account *auth.Account, resp *http.Re
 			if opts.asyncPersist && persistUsage {
 				result.Usage7dRateLimited, result.Premium5hRateLimited = store.MarkUsageFrameCooldowns(account, observedAt)
 			}
+			// Only the windows in this accepted publication belong to this
+			// observation. The legacy snapshot can contain an older sibling.
+			observeCodexHeaders(store, account, resp, observation, observedAt, opts.quotaSource, opts.quotaRef)
 		}
 	}
 	applied := false
@@ -10193,7 +10286,7 @@ func (h *Handler) ListModels(c *gin.Context) {
 	// middleware (including older embedders); a real key always gets an
 	// isolated, read-only account snapshot.
 	if row := h.modelDiscoveryKey(c); row != nil {
-		api.SendList(c, "list", h.scopedModelChoices(c, ctx, row))
+		api.SendList(c, "list", h.providerModelChoices(c, row, h.scopedModelChoices(c, ctx, row)))
 		return
 	}
 	catalog, _ := ListModelCatalog(ctx, h.db)
@@ -10207,7 +10300,7 @@ func (h *Handler) ListModels(c *gin.Context) {
 			OwnedBy: "openai",
 		})
 	}
-	api.SendList(c, "list", collapseAntigravityModelChoices(models))
+	api.SendList(c, "list", h.providerModelChoices(c, nil, collapseAntigravityModelChoices(models)))
 }
 
 func (h *Handler) supportedModelIDs(ctx context.Context) []string {

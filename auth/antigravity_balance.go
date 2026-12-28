@@ -253,6 +253,7 @@ func (a *Account) antigravityExpiryUrgency(model string, horizon time.Duration, 
 // Fresh 选号据此识别「这是一次 Antigravity 请求」，从而在 round_robin 下启用加权避险；
 // 其余渠道与模式完全走既有选号逻辑，行为不变。
 type SelectionOptions struct {
+	Quota    *QuotaSelection
 	Provider string // 例如 database.UpstreamChannelAntigravity；空表示不指定/通用
 	Model    string // public model
 	Policy   DispatchPolicy

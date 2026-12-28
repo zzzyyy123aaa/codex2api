@@ -33,6 +33,7 @@ import (
 
 	"github.com/codex2api/internal/i18n"
 	"golang.org/x/net/idna"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/codex2api/auth"
 	"github.com/codex2api/cache"
@@ -221,6 +222,7 @@ type Handler struct {
 	resetCreditPostCancel          context.CancelFunc
 	resetCreditPostClosed          bool
 	settingsUpdateMu               sync.Mutex
+	quotaPageReads                 singleflight.Group
 
 	// 重复账号合并互斥锁：串行化 mergeRefreshedDuplicateIntoExisting，
 	// 防止并发导入同一身份的多个账号时互相合并、把双方都软删（账号丢失）。
@@ -1202,6 +1204,13 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	api.POST("/accounts/codex/batch-models", h.BatchCodexModels)
 	api.POST("/accounts/codex/agent-identity", h.ImportCodexAgentIdentity)
 	api.POST("/accounts/codex/agent-identity/import", h.BatchImportCodexAgentIdentity)
+	api.GET("/provider-resources/:id", h.getProviderResource)
+	api.GET("/provider-routes", h.getProviderRoutes)
+	api.PUT("/provider-routes", h.putProviderRoute)
+	api.GET("/quota/policy", h.GetQuotaPolicy)
+	api.PUT("/quota/policy", h.PutQuotaPolicy)
+	h.registerQuotaDashboardRoutes(api)
+	h.registerResourceDashboardRoutes(api)
 	api.POST("/accounts/openai-responses", h.AddOpenAIResponsesAccount)
 	api.POST("/accounts/openai-responses/models", h.FetchOpenAIResponsesModels)
 	api.PATCH("/accounts/:id/openai-responses", h.UpdateOpenAIResponsesAccount)
@@ -1510,6 +1519,14 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 //     设置初始密钥，或者在 .env 中显式设置 ADMIN_SECRET 后重启。
 func (h *Handler) adminAuthMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
+		c.Header("Cache-Control", "no-store")
+		c.Header("Pragma", "no-cache")
+		// Never let two intermediaries resolve different administrator
+		// identities from an ambiguous credential header.
+		if len(c.Request.Header.Values("X-Admin-Key")) > 1 || len(c.Request.Header.Values("Authorization")) > 1 {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "ambiguous_admin_credentials"})
+			return
+		}
 		adminSecret, source := h.resolveAdminSecret(c.Request.Context())
 		if adminSecret == "" {
 			// fail-closed：拒绝并提示用户配置 ADMIN_SECRET
@@ -1551,9 +1568,6 @@ func (h *Handler) adminAuthMiddleware() gin.HandlerFunc {
 			return
 		}
 
-		// 清理输入
-		adminKey = security.SanitizeInput(adminKey)
-
 		// 使用安全比较防止时序攻击
 		if !security.SecureCompare(adminKey, adminSecret) {
 			// 记录安全审计日志
@@ -1576,10 +1590,6 @@ func (h *Handler) adminAuthMiddleware() gin.HandlerFunc {
 		if c.FullPath() == "/api/admin"+accountImportFolderRoute {
 			c.Set(accountImportOwnerKey, sha256.Sum256([]byte(adminKey)))
 		}
-
-		// 管理端响应包含 raw_key、auth.json、settings 等秘密，禁止中间缓存保存。
-		c.Header("Cache-Control", "no-store")
-		c.Header("Pragma", "no-cache")
 
 		// 成功认证，记录审计日志
 		if security.IsSensitiveEndpoint(c.Request.URL.Path) {
@@ -2737,6 +2747,11 @@ func (h *Handler) UpdateAccountCredit(c *gin.Context) {
 
 	// 传入 *bool：nil = 不修改该字段
 	if err := h.store.UpdateAccountCredit(id, req.CreditEnabled, req.CreditSkipUsageWindow); err != nil {
+		var invalid *database.QuotaPolicyError
+		if errors.As(err, &invalid) {
+			quotaConfigError(c, err)
+			return
+		}
 		writeError(c, http.StatusInternalServerError, "更新信用设置失败: "+err.Error())
 		return
 	}
@@ -2915,6 +2930,11 @@ func (h *Handler) UpdateAccountScheduler(c *gin.Context) {
 	}
 
 	if err := h.db.UpdateAccountSchedulerMetadata(ctx, id, update.ScoreBiasOverride, update.BaseConcurrencyOverride, update.SkipWarmTier, update.AllowedAPIKeyIDs, database.OptionalStringSlice{Set: update.Tags.Set, Values: update.Tags.Values}, update.GroupIDs, update.ProxyURL, update.CredentialUpdates); err != nil {
+		var invalid *database.QuotaPolicyError
+		if errors.As(err, &invalid) {
+			quotaConfigError(c, err)
+			return
+		}
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(c, http.StatusNotFound, "账号不存在")
 			return
@@ -4357,22 +4377,24 @@ func (h *Handler) streamAddATAccounts(c *gin.Context, req addATAccountReq, token
 }
 
 type addOpenAIResponsesAccountReq struct {
-	Name                       string            `json:"name"`
-	BaseURL                    string            `json:"base_url"`
-	APIKey                     string            `json:"api_key"`
-	BalanceQueryURL            string            `json:"balance_query_url"`
-	Models                     []string          `json:"models"`
-	ModelMapping               string            `json:"model_mapping"`
-	IgnoreDefaultTier          *bool             `json:"ignore_default_tier_downgrade"`
-	ResponsesIdentityMode      *string           `json:"responses_identity_mode"`
-	CodexClientMetadataMode    *string           `json:"codex_client_metadata_mode"`
-	CodexPassthroughMode       *string           `json:"codex_passthrough_mode"`
-	ResponsesUpstreamTransport *string           `json:"responses_upstream_transport"`
-	ProxyURL                   string            `json:"proxy_url"`
-	CustomHeaders              map[string]string `json:"custom_headers"`
+	Provider                   *auth.ProviderProfile `json:"provider"`
+	Name                       string                `json:"name"`
+	BaseURL                    string                `json:"base_url"`
+	APIKey                     string                `json:"api_key"`
+	BalanceQueryURL            string                `json:"balance_query_url"`
+	Models                     []string              `json:"models"`
+	ModelMapping               string                `json:"model_mapping"`
+	IgnoreDefaultTier          *bool                 `json:"ignore_default_tier_downgrade"`
+	ResponsesIdentityMode      *string               `json:"responses_identity_mode"`
+	CodexClientMetadataMode    *string               `json:"codex_client_metadata_mode"`
+	CodexPassthroughMode       *string               `json:"codex_passthrough_mode"`
+	ResponsesUpstreamTransport *string               `json:"responses_upstream_transport"`
+	ProxyURL                   string                `json:"proxy_url"`
+	CustomHeaders              map[string]string     `json:"custom_headers"`
 }
 
 type fetchOpenAIResponsesModelsReq struct {
+	ProviderCatalog       bool              `json:"provider_catalog"`
 	ResponsesIdentityMode *string           `json:"responses_identity_mode"`
 	AccountID             int64             `json:"account_id"`
 	BaseURL               string            `json:"base_url"`
@@ -4385,6 +4407,10 @@ func (h *Handler) AddOpenAIResponsesAccount(c *gin.Context) {
 	var req addOpenAIResponsesAccountReq
 	if err := c.ShouldBindJSON(&req); err != nil {
 		writeError(c, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	if req.Provider != nil {
+		h.saveProviderAccount(c, req, 0)
 		return
 	}
 
@@ -4547,6 +4573,10 @@ func (h *Handler) FetchOpenAIResponsesModels(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, "请求格式错误")
 		return
 	}
+	if req.ProviderCatalog {
+		h.providerModels(c, req)
+		return
+	}
 
 	req.APIKey = strings.TrimSpace(req.APIKey)
 	hasExplicitAPIKey := req.APIKey != ""
@@ -4637,7 +4667,7 @@ func (h *Handler) FetchOpenAIResponsesModels(c *gin.Context) {
 
 func (h *Handler) UpdateOpenAIResponsesAccount(c *gin.Context) {
 	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
-	if err != nil {
+	if err != nil || id <= 0 {
 		writeError(c, http.StatusBadRequest, "无效的账号 ID")
 		return
 	}
@@ -4645,6 +4675,10 @@ func (h *Handler) UpdateOpenAIResponsesAccount(c *gin.Context) {
 	var req addOpenAIResponsesAccountReq
 	if err := c.ShouldBindJSON(&req); err != nil {
 		writeError(c, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	if req.Provider != nil {
+		h.saveProviderAccount(c, req, id)
 		return
 	}
 	req.Name = security.SanitizeInput(req.Name)
@@ -6581,6 +6615,10 @@ func (h *Handler) RefreshAccountUsage(c *gin.Context) {
 	defer cancel()
 
 	if err := h.ProbeUsageSnapshot(ctx, account); err != nil {
+		if errors.Is(err, errUnmeteredInference) {
+			writeError(c, http.StatusServiceUnavailable, err.Error())
+			return
+		}
 		writeError(c, http.StatusBadGateway, fmt.Sprintf("刷新用量失败: %s", err.Error()))
 		return
 	}
@@ -7765,6 +7803,9 @@ func (h *Handler) syncAccountPlanAfterReset(_ context.Context, acc *auth.Account
 func (h *Handler) syncSingleAccountPlanOnReset(ctx context.Context, acc *auth.Account) error {
 	if h == nil || h.store == nil || acc == nil || acc.IsRelayStyle() || acc.GetAccessToken() == "" {
 		return nil
+	}
+	if h.adminInferenceBlocked() {
+		return errUnmeteredInference
 	}
 	model, err := h.connectionTestModelForAccount(ctx, acc, "")
 	if err != nil {
@@ -9565,6 +9606,7 @@ func (h *Handler) DeleteAPIKey(c *gin.Context) {
 // ==================== Settings ====================
 
 type settingsResponse struct {
+	QuotaPolicy database.QuotaPolicy `json:"quota_policy"`
 	database.CodexWSFallbackSettings
 	database.PersistentSettings
 	SiteName                            string `json:"site_name"`
@@ -9782,6 +9824,7 @@ type settingsResponse struct {
 type rawJSON = json.RawMessage
 
 type updateSettingsReq struct {
+	QuotaPolicy                         json.RawMessage                  `json:"quota_policy"`
 	PersistentFirstTokenTimeoutSec      *int                             `json:"persistent_first_token_timeout_seconds"`
 	PersistentSilenceExempt             *bool                            `json:"persistent_silence_exempt"`
 	BackgroundResponsesEnabled          *bool                            `json:"background_responses_enabled"`
@@ -10642,6 +10685,7 @@ func (h *Handler) GetSettings(c *gin.Context) {
 	}
 	modelCooldownSettings := h.store.GetModelCooldownSettings()
 	continuousRetryPolicy := h.store.GetContinuousRetryPolicy()
+	appliedMode, appliedPolicy := h.store.QuotaPolicySnapshot()
 	c.JSON(http.StatusOK, settingsResponse{
 		CodexWSFallbackSettings:             runtimeCfg.WSFallback,
 		PersistentSettings:                  runtimeCfg.PersistentSettings,
@@ -10736,7 +10780,8 @@ func (h *Handler) GetSettings(c *gin.Context) {
 		CodexSyncedVSCodeBuild:              proxy.CurrentRuntimeSettings().CodexSyncedVSCodeBuild,
 		CodexClientVersions:                 proxy.CodexClientVersionCacheView(),
 		CodexEffectiveCLIVersion:            proxy.LatestCodexCLIVersionForHeaders(),
-		SchedulerMode:                       h.store.GetSchedulerMode(),
+		SchedulerMode:                       appliedMode,
+		QuotaPolicy:                         appliedPolicy,
 		AffinityMode:                        h.store.GetAffinityMode(),
 		SessionAffinitySpread:               h.store.GetSessionAffinitySpread(),
 		SessionSlotBufferEnabled:            h.store.SessionSlotBufferEnabled(),
@@ -11012,7 +11057,9 @@ func parseCodexPlanModelAllowlists(raw json.RawMessage) (map[string][]string, er
 // UpdateSettings 更新系统设置（实时生效）
 func (h *Handler) UpdateSettings(c *gin.Context) {
 	var req updateSettingsReq
-	if err := c.ShouldBindJSON(&req); err != nil {
+	var raw json.RawMessage
+	decoder := json.NewDecoder(c.Request.Body)
+	if decoder.Decode(&raw) != nil || json.Unmarshal(raw, &req) != nil || decoder.Decode(new(any)) != io.EOF {
 		writeError(c, http.StatusBadRequest, "请求格式错误")
 		return
 	}
@@ -11026,6 +11073,27 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	}
 	h.settingsUpdateMu.Lock()
 	defer h.settingsUpdateMu.Unlock()
+	if len(req.QuotaPolicy) > 0 {
+		// Keep the original object, including key spelling and duplicates.
+		// Binding directly into updateSettingsReq would silently merge aliases.
+		var pair quotaPolicyReq
+		if len(raw) > 256<<10 || decodePolicyObject(bytes.NewReader(raw), &pair) != nil {
+			quotaConfigError(c, &database.QuotaPolicyError{Field: "quota_policy", Reason: "save_separately"})
+			return
+		}
+		h.commitPolicy(c, pair)
+		return
+	}
+	if req.SchedulerMode != nil {
+		mode := strings.ToLower(strings.TrimSpace(*req.SchedulerMode))
+		switch mode {
+		case "round_robin", "remaining_quota", "fill_first", auth.SchedulerModeReset5hFirst, auth.SchedulerModeQuotaPaced:
+			req.SchedulerMode = &mode
+		default:
+			writeError(c, http.StatusBadRequest, "scheduler_mode 必须是 round_robin、remaining_quota、fill_first、reset_5h_first 或 quota_paced")
+			return
+		}
+	}
 	if req.ResponseCacheConfigGeneration != nil {
 		writeError(c, http.StatusBadRequest, "response_cache_config_generation 为只读字段")
 		return
@@ -11265,6 +11333,20 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	if settingsErr != nil {
 		writeError(c, http.StatusInternalServerError, "读取现有设置失败："+settingsErr.Error())
 		return
+	}
+	if req.SchedulerMode != nil && *req.SchedulerMode == "quota_paced" && (existingSettings == nil || existingSettings.SchedulerMode != "quota_paced") {
+		quotaConfigError(c, &database.QuotaPolicyError{Field: "quota_mode", Reason: "enforce_required"})
+		return
+	}
+	if existingSettings != nil && existingSettings.QuotaPolicy != nil && existingSettings.QuotaPolicy.Version > 0 {
+		if req.SchedulerMode != nil && *req.SchedulerMode != existingSettings.SchedulerMode {
+			quotaConfigError(c, database.ErrQuotaPolicyVersion)
+			return
+		}
+		if existingSettings.QuotaPolicy.Mode == "enforce" && req.IgnoreUsageLimitStatus != nil && *req.IgnoreUsageLimitStatus {
+			quotaConfigError(c, &database.QuotaPolicyError{Field: "ignore_usage_limit_status", Reason: "conflict"})
+			return
+		}
 	}
 	var wsFallbackJSON string
 	var wsFallback database.CodexWSFallbackSettings
@@ -11854,11 +11936,6 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		log.Printf("设置已更新: codex_cli_version_sync_interval_hours = %d", v)
 	}
 
-	if req.SchedulerMode != nil {
-		h.store.SetSchedulerMode(*req.SchedulerMode)
-		log.Printf("设置已更新: scheduler_mode = %s", *req.SchedulerMode)
-	}
-
 	if req.AffinityMode != nil {
 		h.store.SetAffinityMode(*req.AffinityMode)
 		log.Printf("设置已更新: affinity_mode = %s", *req.AffinityMode)
@@ -12171,42 +12248,6 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		publicAccountPortalPageEnabled = *req.PublicAccountPortalPageEnabled
 		log.Printf("设置已更新: public_account_portal_page_enabled = %t", publicAccountPortalPageEnabled)
 	}
-	if req.AutoPause5hThreshold != nil || req.AutoPause7dThreshold != nil {
-		t5h := h.store.GetGlobalAutoPause5hThreshold()
-		t7d := h.store.GetGlobalAutoPause7dThreshold()
-		if req.AutoPause5hThreshold != nil {
-			t5h = *req.AutoPause5hThreshold
-		}
-		if req.AutoPause7dThreshold != nil {
-			t7d = *req.AutoPause7dThreshold
-		}
-		h.store.SetGlobalAutoPauseThresholds(t5h, t7d)
-		log.Printf("设置已更新: auto_pause thresholds 5h=%.4f 7d=%.4f", t5h, t7d)
-	}
-	if req.AutoPause5hGuardBandPercent != nil {
-		h.store.SetAutoPause5hGuardBandPercent(*req.AutoPause5hGuardBandPercent)
-		log.Printf("设置已更新: auto_pause_5h_guard_band_percent = %.2f", *req.AutoPause5hGuardBandPercent)
-	}
-	if req.AutoPause5hGuardConcurrency != nil {
-		h.store.SetAutoPause5hGuardConcurrency(*req.AutoPause5hGuardConcurrency)
-		log.Printf("设置已更新: auto_pause_5h_guard_concurrency = %d", *req.AutoPause5hGuardConcurrency)
-	}
-	if req.SmartPacingEnabled != nil {
-		h.store.SetSmartPacingEnabled(*req.SmartPacingEnabled)
-		log.Printf("设置已更新: smart_pacing_enabled = %t", *req.SmartPacingEnabled)
-	}
-	if req.SmartPacingMinConcurrency != nil {
-		h.store.SetSmartPacingMinConcurrency(*req.SmartPacingMinConcurrency)
-		log.Printf("设置已更新: smart_pacing_min_concurrency = %d", *req.SmartPacingMinConcurrency)
-	}
-	if req.SmartPacingWindows != nil {
-		h.store.SetSmartPacingWindows(*req.SmartPacingWindows)
-		log.Printf("设置已更新: smart_pacing_windows = %s", h.store.GetSmartPacingWindows())
-	}
-	if req.IgnoreUsageLimitStatus != nil {
-		h.store.SetIgnoreUsageLimitStatus(*req.IgnoreUsageLimitStatus)
-		log.Printf("设置已更新: ignore_usage_limit_status = %t", *req.IgnoreUsageLimitStatus)
-	}
 	if req.AutoResetCredits5hExhaustionEnabled != nil {
 		runtimeCfg.AutoResetCredits5hExhaustionEnabled = *req.AutoResetCredits5hExhaustionEnabled
 	}
@@ -12461,6 +12502,14 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		imgConfigJSON = "{}"
 	}
 
+	// A partial update must retain the persisted mode even when this
+	// process has an older runtime snapshot. Publish only after commit.
+	schedulerMode := h.store.GetSchedulerMode()
+	if req.SchedulerMode != nil {
+		schedulerMode = *req.SchedulerMode
+	} else if existingSettings != nil && existingSettings.SchedulerMode != "" {
+		schedulerMode = existingSettings.SchedulerMode
+	}
 	// 持久化保存到数据库
 	systemSettings := &database.SystemSettings{
 		PersistentSettingsJSON:              persistentJSON,
@@ -12534,7 +12583,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		CodexSyncedDesktopMacBuild:          proxy.CurrentRuntimeSettings().CodexSyncedDesktopMacBuild,
 		CodexSyncedDesktopWindowsBuild:      proxy.CurrentRuntimeSettings().CodexSyncedDesktopWindowsBuild,
 		CodexSyncedVSCodeBuild:              proxy.CurrentRuntimeSettings().CodexSyncedVSCodeBuild,
-		SchedulerMode:                       h.store.GetSchedulerMode(),
+		SchedulerMode:                       schedulerMode,
 		AffinityMode:                        h.store.GetAffinityMode(),
 		SessionAffinitySpread:               h.store.GetSessionAffinitySpread(),
 		SessionSlotBufferEnabled:            sessionSlotBufferEnabled,
@@ -12609,6 +12658,41 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 
 	// 防护列与 system_settings 其余列在同一行、同一事务中提交：任一写入失败
 	// 都不会留下已保存的防护配置。热应用必须等事务提交成功后再执行。
+	if existingSettings != nil {
+		systemSettings.QuotaPolicy = existingSettings.QuotaPolicy
+		systemSettings.AutoPause5hThreshold = existingSettings.AutoPause5hThreshold
+		systemSettings.AutoPause7dThreshold = existingSettings.AutoPause7dThreshold
+		systemSettings.AutoPause5hGuardBandPercent = existingSettings.AutoPause5hGuardBandPercent
+		systemSettings.AutoPause5hGuardConcurrency = existingSettings.AutoPause5hGuardConcurrency
+		systemSettings.SmartPacingEnabled = existingSettings.SmartPacingEnabled
+		systemSettings.SmartPacingMinConcurrency = existingSettings.SmartPacingMinConcurrency
+		systemSettings.SmartPacingWindows = existingSettings.SmartPacingWindows
+		systemSettings.IgnoreUsageLimitStatus = existingSettings.IgnoreUsageLimitStatus
+	}
+	if req.AutoPause5hThreshold != nil {
+		systemSettings.AutoPause5hThreshold = *req.AutoPause5hThreshold
+	}
+	if req.AutoPause7dThreshold != nil {
+		systemSettings.AutoPause7dThreshold = *req.AutoPause7dThreshold
+	}
+	if req.AutoPause5hGuardBandPercent != nil {
+		systemSettings.AutoPause5hGuardBandPercent = *req.AutoPause5hGuardBandPercent
+	}
+	if req.AutoPause5hGuardConcurrency != nil {
+		systemSettings.AutoPause5hGuardConcurrency = *req.AutoPause5hGuardConcurrency
+	}
+	if req.SmartPacingEnabled != nil {
+		systemSettings.SmartPacingEnabled = *req.SmartPacingEnabled
+	}
+	if req.SmartPacingMinConcurrency != nil {
+		systemSettings.SmartPacingMinConcurrency = *req.SmartPacingMinConcurrency
+	}
+	if req.SmartPacingWindows != nil {
+		systemSettings.SmartPacingWindows = *req.SmartPacingWindows
+	}
+	if req.IgnoreUsageLimitStatus != nil {
+		systemSettings.IgnoreUsageLimitStatus = *req.IgnoreUsageLimitStatus
+	}
 	var committedOutputGuard database.OutputGuardSettings
 	if outputGuardUpdateRequested {
 		committedOutputGuard, err = h.db.UpdateSystemSettingsWithOutputGuard(c.Request.Context(), systemSettings, outputGuardUpdate)
@@ -12616,6 +12700,11 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		err = h.db.UpdateSystemSettings(c.Request.Context(), systemSettings)
 	}
 	if err != nil {
+		var policyErr *database.QuotaPolicyError
+		if errors.Is(err, database.ErrQuotaPolicyVersion) || errors.As(err, &policyErr) {
+			quotaConfigError(c, err)
+			return
+		}
 		log.Printf("无法持久化保存设置: %v", err)
 		if wsFallbackJSON != "" {
 			writeError(c, http.StatusInternalServerError, "WebSocket 降级设置保存失败")
@@ -12679,6 +12768,46 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		writeError(c, http.StatusInternalServerError, "保存系统设置失败，设置未生效："+err.Error())
 		return
 	} else {
+		if req.AutoPause5hThreshold != nil || req.AutoPause7dThreshold != nil {
+			t5h := h.store.GetGlobalAutoPause5hThreshold()
+			t7d := h.store.GetGlobalAutoPause7dThreshold()
+			if req.AutoPause5hThreshold != nil {
+				t5h = *req.AutoPause5hThreshold
+			}
+			if req.AutoPause7dThreshold != nil {
+				t7d = *req.AutoPause7dThreshold
+			}
+			h.store.SetGlobalAutoPauseThresholds(t5h, t7d)
+			log.Printf("设置已更新: auto_pause thresholds 5h=%.4f 7d=%.4f", t5h, t7d)
+		}
+		if req.AutoPause5hGuardBandPercent != nil {
+			h.store.SetAutoPause5hGuardBandPercent(*req.AutoPause5hGuardBandPercent)
+			log.Printf("设置已更新: auto_pause_5h_guard_band_percent = %.2f", *req.AutoPause5hGuardBandPercent)
+		}
+		if req.AutoPause5hGuardConcurrency != nil {
+			h.store.SetAutoPause5hGuardConcurrency(*req.AutoPause5hGuardConcurrency)
+			log.Printf("设置已更新: auto_pause_5h_guard_concurrency = %d", *req.AutoPause5hGuardConcurrency)
+		}
+		if req.SmartPacingEnabled != nil {
+			h.store.SetSmartPacingEnabled(*req.SmartPacingEnabled)
+			log.Printf("设置已更新: smart_pacing_enabled = %t", *req.SmartPacingEnabled)
+		}
+		if req.SmartPacingMinConcurrency != nil {
+			h.store.SetSmartPacingMinConcurrency(*req.SmartPacingMinConcurrency)
+			log.Printf("设置已更新: smart_pacing_min_concurrency = %d", *req.SmartPacingMinConcurrency)
+		}
+		if req.SmartPacingWindows != nil {
+			h.store.SetSmartPacingWindows(*req.SmartPacingWindows)
+			log.Printf("设置已更新: smart_pacing_windows = %s", h.store.GetSmartPacingWindows())
+		}
+		if req.IgnoreUsageLimitStatus != nil {
+			h.store.SetIgnoreUsageLimitStatus(*req.IgnoreUsageLimitStatus)
+			log.Printf("设置已更新: ignore_usage_limit_status = %t", *req.IgnoreUsageLimitStatus)
+		}
+		if req.SchedulerMode != nil {
+			h.store.SetSchedulerMode(schedulerMode)
+			log.Printf("设置已更新: scheduler_mode = %s", schedulerMode)
+		}
 		if req.BackgroundQuietHours != nil {
 			_ = h.store.SetBackgroundQuietHours(quietHours)
 		}
@@ -12890,6 +13019,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	// An unrelated save can read another replica's persisted scope without applying it here.
 	activePromptFilter := h.store.GetPromptFilterConfigSnapshot()
 
+	appliedMode, appliedPolicy := h.store.QuotaPolicySnapshot()
 	c.JSON(http.StatusOK, settingsResponse{
 		CodexWSFallbackSettings:             runtimeCfg.WSFallback,
 		PersistentSettings:                  runtimeCfg.PersistentSettings,
@@ -12984,7 +13114,8 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		CodexSyncedVSCodeBuild:              proxy.CurrentRuntimeSettings().CodexSyncedVSCodeBuild,
 		CodexClientVersions:                 proxy.CodexClientVersionCacheView(),
 		CodexEffectiveCLIVersion:            proxy.LatestCodexCLIVersionForHeaders(),
-		SchedulerMode:                       h.store.GetSchedulerMode(),
+		SchedulerMode:                       appliedMode,
+		QuotaPolicy:                         appliedPolicy,
 		AffinityMode:                        h.store.GetAffinityMode(),
 		SessionAffinitySpread:               h.store.GetSessionAffinitySpread(),
 		SessionSlotBufferEnabled:            h.store.SessionSlotBufferEnabled(),

@@ -12,7 +12,7 @@ func newSessionSlotBufferTestStore(limit int64, accounts ...*Account) *Store {
 	store := (&Store{
 		accounts:                accounts,
 		sessionBindings:         make(map[string]sessionAffinity),
-		sessionSlotReservations: make(map[int64]map[string][]uint64),
+		sessionSlotReservations: make(map[*Account]map[string][]uint64),
 	}).withMaxConcurrency(limit)
 	store.SetSessionSlotBuffer(50 * time.Millisecond)
 	store.SetSessionSlotBufferEnabled(true)
@@ -24,7 +24,7 @@ func TestSessionSlotBufferDisabledByDefault(t *testing.T) {
 	store := (&Store{
 		accounts:                []*Account{account},
 		sessionBindings:         make(map[string]sessionAffinity),
-		sessionSlotReservations: make(map[int64]map[string][]uint64),
+		sessionSlotReservations: make(map[*Account]map[string][]uint64),
 	}).withMaxConcurrency(1)
 	store.SetSessionSlotBuffer(50 * time.Millisecond)
 

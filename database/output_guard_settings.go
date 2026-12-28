@@ -168,6 +168,9 @@ func (db *DB) UpdateOutputGuardSettings(ctx context.Context, update OutputGuardS
 func (db *DB) UpdateSystemSettingsWithOutputGuard(ctx context.Context, settings *SystemSettings, update OutputGuardSettingsUpdate) (OutputGuardSettings, error) {
 	var committed OutputGuardSettings
 	err := db.withWriteTx(ctx, func(tx *sql.Tx) error {
+		if err := db.guardSchedulerWrite(ctx, tx, settings); err != nil {
+			return err
+		}
 		if err := updateSystemSettingsWithExecer(ctx, tx, settings); err != nil {
 			return err
 		}

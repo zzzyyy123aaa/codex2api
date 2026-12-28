@@ -78,6 +78,9 @@ func main() {
 	}
 	defer db.Close()
 	if migrateOnlyEnabled() {
+		if err := db.MigrateSQLiteQuotaReservationIndexes(context.Background()); err != nil {
+			log.Fatalf("升级 SQLite 额度索引失败，请核对索引状态: %v", err)
+		}
 		log.Println("数据库迁移完成，CODEX_MIGRATE_ONLY 已启用，进程退出")
 		return
 	}
@@ -101,7 +104,10 @@ func main() {
 	if err == nil && settings == nil {
 		// 初次运行，保存初始安全设置到数据库
 		log.Printf("初次运行，初始化系统默认设置...")
+		defaultPolicy := database.DefaultQuotaPolicy()
 		settings = &database.SystemSettings{
+			SchedulerMode:                     "round_robin",
+			QuotaPolicy:                       &defaultPolicy,
 			SiteName:                          database.DefaultSiteName,
 			MaxConcurrency:                    2,
 			CodexTelemetryEnabled:             false, // 实验性:模拟遥测默认不外发,由部署者显式开启
@@ -429,6 +435,14 @@ func main() {
 	adminHandler.SetPoolSizes(settings.PgMaxConns, settings.RedisPoolSize)
 	store.SetUsageProbeFunc(adminHandler.ProbeUsageSnapshot)
 
+	// Fence background probes too. Account hydration can take several minutes,
+	// during which another instance may have committed an enforced revision.
+	defer store.Stop()
+	backgroundCtx, cancelBackground := context.WithCancel(context.Background())
+	stopPolicySync, err := store.StartQuotaPolicySync(backgroundCtx)
+	if err != nil {
+		log.Fatal("无法确认调度策略版本，已停止启动")
+	}
 	// 启动后台刷新
 	store.StartBackgroundRefresh()
 	// Antigravity groups summary 周期巡检（Spec §5.3）：随 Store 生命周期启动，
@@ -437,8 +451,11 @@ func main() {
 	store.TriggerUsageProbeAsync()
 	store.TriggerRecoveryProbeAsync()
 	store.TriggerAutoCleanupAsync()
-	defer store.Stop()
-	backgroundCtx, cancelBackground := context.WithCancel(context.Background())
+	quotaStopped := store.StartQuotaRecovery(backgroundCtx)
+	personalStopped, err := adminHandler.StartPersonalOAuth(backgroundCtx)
+	if err != nil {
+		log.Print("个人授权管理启动失败，已保持关闭，请检查所有者证书、地址和密钥配置")
+	}
 	adminHandler.StartQualityTests(backgroundCtx)
 	defer cancelBackground()
 	if !proxy.StartResponseCacheSettingsPoller(backgroundCtx, db) {
@@ -776,6 +793,11 @@ func main() {
 	adminHandler.WaitScheduledConnectionTests()
 	adminHandler.WaitQualityTests()
 	adminHandler.WaitIntelligenceChecks()
+	<-quotaStopped
+	stopPolicySync()
+	if personalStopped != nil {
+		<-personalStopped
+	}
 	wsKeepalive.Stop()
 	wsrelay.ShutdownExecutor()
 	if !proxy.DrainResponseCacheBackendWrites(2 * time.Second) {

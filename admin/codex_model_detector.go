@@ -51,6 +51,9 @@ type codexDetectorEvent struct {
 //
 // GET /api/admin/accounts/:id/model-detector?model=gpt-5.6-sol&samples=1
 func (h *Handler) DetectCodexModel(c *gin.Context) {
+	if h.rejectUnmeteredInference(c) {
+		return
+	}
 	id, err := strconv.ParseInt(strings.TrimSpace(c.Param("id")), 10, 64)
 	if err != nil {
 		writeError(c, http.StatusBadRequest, "无效的账号 ID")
@@ -214,6 +217,9 @@ func parseCodexDetectorConcurrency(raw string) (int, error) {
 }
 
 func (h *Handler) executeModelDetectorProbe(ctx context.Context, account *auth.Account, model string, challenge proxy.ModelTraceChallenge) (string, error) {
+	if h.adminInferenceBlocked() {
+		return "", errUnmeteredInference
+	}
 	if account != nil && account.IsClaudeOAuth() {
 		return h.executeClaudeDetectorProbe(ctx, account, model, challenge)
 	}

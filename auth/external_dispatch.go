@@ -14,7 +14,8 @@ import (
 type PinnedAccountFailure string
 
 const (
-	PinnedAccountAvailable PinnedAccountFailure = ""
+	PinnedAccountAvailable        PinnedAccountFailure = ""
+	PinnedAccountQuotaUnavailable PinnedAccountFailure = "quota_unavailable"
 	// PinnedAccountNotFound covers both a missing account and one this API key
 	// may not use, so a key cannot probe accounts outside its scope.
 	PinnedAccountNotFound PinnedAccountFailure = "not_found"
@@ -42,6 +43,12 @@ const (
 // see the load. It does not consume the account's dispatch-count budget.
 // Callers release it with Release, like any scheduled account.
 func (s *Store) AcquirePinnedAccount(id int64, apiKeyID int64, filter AccountFilter) (*Account, PinnedAccountFailure) {
+	return s.AcquirePinnedAccountWithOptions(id, apiKeyID, filter, SelectionOptions{})
+}
+
+// AcquirePinnedAccountWithOptions never changes the selected identity.
+// Only quota_paced adds the regular dispatch limits and shared reservation.
+func (s *Store) AcquirePinnedAccountWithOptions(id int64, apiKeyID int64, filter AccountFilter, opts SelectionOptions) (*Account, PinnedAccountFailure) {
 	if s == nil || id <= 0 {
 		return nil, PinnedAccountNotFound
 	}
@@ -52,6 +59,18 @@ func (s *Store) AcquirePinnedAccount(id int64, apiKeyID int64, filter AccountFil
 	if failure := s.pinnedAccountUsability(target); failure != PinnedAccountAvailable {
 		return nil, failure
 	}
+	epoch := s.QuotaModeEpoch()
+	if epoch%2 != 0 {
+		a, _, _ := s.nextPaced("", apiKeyID, nil, filter, false, id, opts)
+		if a == nil {
+			return nil, PinnedAccountQuotaUnavailable
+		}
+		return a, PinnedAccountAvailable
+	}
+	if opts.Quota != nil {
+		opts.Quota.result(ErrQuotaSelectionUnavailable, time.Time{})
+		return nil, PinnedAccountQuotaUnavailable
+	}
 	if filter != nil && !filter(target) {
 		return nil, PinnedAccountUnsupported
 	}
@@ -59,6 +78,10 @@ func (s *Store) AcquirePinnedAccount(id int64, apiKeyID int64, filter AccountFil
 		return nil, PinnedAccountEgressUnavailable
 	}
 	reservePinnedAccountSlot(target)
+	if s.QuotaModeEpoch() != epoch {
+		s.Release(target)
+		return nil, PinnedAccountQuotaUnavailable
+	}
 	// A 401 or an admin disable may land between the check and the reservation.
 	if failure := pinnedAccountFlagFailure(target); failure != PinnedAccountAvailable {
 		s.Release(target)

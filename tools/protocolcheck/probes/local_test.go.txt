@@ -1,0 +1,100 @@
+package proxy
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"testing"
+
+	"github.com/codex2api/auth"
+	"github.com/codex2api/database"
+	"github.com/tidwall/gjson"
+)
+
+// Mounted only in the comparison process. Exercise exactly the preview
+// profile and output writer used by providerSend, without a network client.
+func TestProtocolProbe(t *testing.T) {
+	var cases []struct {
+		ID, From, Kind, Body string
+		Frames               []string
+	}
+	type result struct {
+		ID          string            `json:"id"`
+		Rejected    bool              `json:"rejected"`
+		Diagnostics []string          `json:"diagnostics"`
+		Outputs     []json.RawMessage `json:"outputs"`
+	}
+	raw, err := os.ReadFile(os.Getenv("CODEX_COMPARE_INPUT"))
+	if err != nil || json.Unmarshal(raw, &cases) != nil || len(cases) == 0 {
+		t.Fatal("fixture input unavailable")
+	}
+	rows := make([]result, 0, len(cases))
+	for _, tc := range cases {
+		r := result{ID: tc.ID}
+		reject := func(reason string) { r.Rejected = true; r.Diagnostics = []string{reason} }
+		fromChat := tc.From == "chat"
+		if tc.Kind == "request" {
+			// These two supported targets are intentionally asymmetric. In
+			// particular, Kilo has no parallel tools or reasoning capability.
+			p := auth.ProviderProfile{Protocol: "chat", Platform: "kilo", Product: "pass", Region: "global"}
+			if fromChat {
+				p.Protocol, p.Platform, p.Product = "responses", "openai", "api"
+			}
+			p.Models = []database.ProviderModel{{Model: "mini", Stream: true, Tools: true, Reasoning: fromChat}}
+			body := []byte(tc.Body)
+			if wire, err := providerPayload(body, fromChat, p, "mini"); err == nil {
+				r.Outputs = append(r.Outputs, wire)
+			} else if !providerUniqueJSON(gjson.ParseBytes(body), 0) {
+				reject("duplicate_key")
+			} else if gjson.GetBytes(body, "previous_response_id").Exists() {
+				reject("parent_not_portable")
+			} else if needs, e := providerNeeds(body, fromChat); e != nil {
+				reject("schema_or_history")
+			} else if !needs.SupportedByResource(p, "mini") {
+				reject("model_capability")
+			} else {
+				reject("bridge_control")
+			}
+		} else {
+			stream := tc.Kind == "sse"
+			ct, text := "application/json", tc.Body
+			if stream {
+				ct = "text/event-stream"
+				var frames bytes.Buffer
+				for _, data := range tc.Frames {
+					frames.WriteString("data: " + data + "\n\n")
+				}
+				text = frames.String()
+			}
+			resp := providerResponse(200, ct, text)
+			if fromChat {
+				adaptGrokProtocolResponse(resp, GrokProtocolResponses, GrokProtocolChatCompletions, "mini", true, []byte(`{"model":"mini","parallel_tool_calls":false,"tools":[{"type":"function","function":{"name":"lookup"}}]}`))
+			}
+			c, w := providerContext(t.Context(), &database.APIKeyRow{}, "{}")
+			err := writeProviderResponse(c, resp, providerRequest{alias: "mini", chat: !fromChat}, stream)
+			resp.Body.Close()
+			if err != nil {
+				reject("invalid_or_interrupted")
+			}
+			if stream {
+				for _, line := range bytes.Split(w.Body.Bytes(), []byte("\n")) {
+					if !bytes.HasPrefix(line, []byte("data: ")) {
+						continue
+					}
+					data := line[6:]
+					if string(data) == "[DONE]" {
+						data = []byte(`"[DONE]"`)
+					}
+					r.Outputs = append(r.Outputs, data)
+				}
+			} else if w.Body.Len() > 0 {
+				r.Outputs = append(r.Outputs, w.Body.Bytes())
+			}
+		}
+		rows = append(rows, r)
+	}
+	out, err := json.Marshal(rows)
+	if err != nil || os.WriteFile(os.Getenv("CODEX_COMPARE_OUTPUT"), out, 0600) != nil {
+		t.Fatal("unable to save comparison")
+	}
+}

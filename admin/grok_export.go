@@ -284,6 +284,9 @@ func grokExportDownloadName(count int, ext string) string {
 // client_id / token_endpoint / oidc_issuer / principal_* —— 导出的文件回灌必然失败
 // （导入侧对 client_id 是硬要求）。这里按平台分派修掉该问题。
 func accountRowToExportEntry(row *database.AccountRow, proxies exportProxyResolver) (any, bool) {
+	if row != nil && row.Type == database.ProviderAccountType {
+		return nil, false
+	}
 	if row != nil && (strings.EqualFold(strings.TrimSpace(row.Platform), "anthropic") ||
 		strings.EqualFold(strings.TrimSpace(row.GetCredential("upstream_type")), auth.UpstreamClaude)) {
 		return nil, false

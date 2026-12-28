@@ -10,8 +10,87 @@ import (
 
 	"github.com/codex2api/auth"
 	"github.com/codex2api/database"
+	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 )
+
+func admissionReason(err error) string {
+	var e *admissionError
+	if errors.As(quotaDenial(err), &e) {
+		return e.reason
+	}
+	return "cancelled"
+}
+
+// Only a definite rate rejection or a same-identity expired-token repair
+// can allow another attempt after an HTTP error. The latter is gated in
+// codexAuthRetry.execute. Neither case is proof of a refundable charge.
+func quotaAttemptRisk(c database.QuotaCompletion) string {
+	switch c.Result {
+	case "completed", "incomplete", "accepted", "http_401", "http_429":
+		return ""
+	case "http_403":
+		return "permission_denied"
+	case "failed":
+		return "effects_unknown"
+	default:
+		return "write_unknown"
+	}
+}
+
+// Record only local, bounded categories. Never copy a provider's error
+// string, response, billing identifier or user-supplied parameter.
+func recordQuotaRateLimit(store *auth.Store, accountID int64, resp *http.Response, decision codex429Decision) {
+	reason := "account_rate"
+	switch {
+	case decision.Scope == rateLimitScopeModel:
+		reason = "model_rate"
+	case decision.Reason == "rate_limited_5h" || decision.Reason == "rate_limited_7d" || decision.Reason == "usage_limit":
+		reason = "subscription_limit"
+	}
+	if resp != nil {
+		if q := quotaSendForReader(resp.Body); q != nil && q.permit != nil {
+			q.permit.wire.demand.decision("cooldown", reason, "upstream", decision.ResetAt, q.attempt, 0)
+			return
+		}
+	}
+	store.RecordQuotaDecision(auth.QuotaDecision{Source: "legacy", Stage: "upstream", Action: "cooldown", Reason: reason, AccountID: accountID, WaitMS: max(0, time.Until(decision.ResetAt).Milliseconds())})
+}
+
+func quotaRejection(resp *http.Response, reason string, cooldown time.Duration) {
+	if resp == nil {
+		return
+	}
+	q := quotaSendForReader(resp.Body)
+	if q == nil || q.permit == nil {
+		return
+	}
+	action := "rejected"
+	if resp.StatusCode == http.StatusTooManyRequests {
+		action = "cooldown"
+	}
+	switch reason {
+	case "balance":
+		reason = "wallet_limit"
+	case "quota":
+		reason = "subscription_limit"
+	case "rate":
+		reason = "account_rate"
+	case "model_rate", "credential_rejected", "permission_denied", "application_limit":
+	default:
+		reason = "write_unknown"
+	}
+	q.permit.wire.demand.decision(action, reason, "upstream", time.Now().Add(cooldown), q.attempt, 0)
+}
+
+func quotaHTTPRetryAllowed(c *gin.Context, status int) bool {
+	ctx := c.Request.Context()
+	if !QuotaEnforced(ctx) {
+		return true
+	}
+	d := quotaDemandFrom(ctx)
+	return status == http.StatusTooManyRequests && !c.Writer.Written() && ctx.Err() == nil && !d.flow.sealed.Load() && time.Now().Before(d.flow.deadline)
+}
 
 type retryAccountExclusions struct {
 	hard        map[int64]bool
@@ -486,6 +565,15 @@ func (h *Handler) waitForRetryAccountAvailableWithGuard(ctx context.Context, aff
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if h.store.QuotaPaced() && opts.Quota == nil {
+		if !QuotaEnforced(ctx) {
+			return nil, "", auth.SessionAffinityGuard{}, QuotaAdmissionDenied("missing_attempt")
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, quotaDemandFrom(ctx).flow.deadline)
+		defer cancel()
+		opts.Quota = selectionQuota(ctx)
+	}
 	var heartbeat auth.SchedulerWaitHeartbeat
 	if keepalive := continuousRetryKeepaliveForContext(ctx); keepalive != nil && keepalive.Active() && continuousRetryKeepaliveInterval > 0 {
 		nextHeartbeat := time.Now().Add(continuousRetryKeepaliveDelay(keepalive))
@@ -604,8 +692,31 @@ func (h *Handler) nextRetryAccountWithGuard(ctx context.Context, affinityKey str
 		return nil, "", auth.SessionAffinityGuard{}, nil
 	}
 	policy := opts.Policy
-	ctx, cancelSelection := context.WithTimeout(ctx, accountSelectionTimeout)
+	budget := accountSelectionTimeout
+	if h.store.QuotaPaced() {
+		if !QuotaEnforced(ctx) {
+			return nil, "", auth.SessionAffinityGuard{}, QuotaAdmissionDenied("missing_attempt")
+		}
+		d := quotaDemandFrom(ctx)
+		d.flow.release()
+		budget = min(budget, time.Until(d.flow.deadline))
+		if d.flow.sealed.Load() {
+			return nil, "", auth.SessionAffinityGuard{}, QuotaAdmissionDenied("write_unknown")
+		}
+		if d.ordinal.Load() > 0 {
+			d.decision("reselected", "retry", "selection", time.Time{}, database.QuotaAttempt{}, 0)
+		}
+	} else if QuotaEnforced(ctx) {
+		return nil, "", auth.SessionAffinityGuard{}, QuotaAdmissionDenied("policy_changed")
+	}
+	if deadline, ok := ctx.Value(codexSelectionDeadline{}).(time.Time); ok && len(exclusions.ForSelection()) == 0 {
+		budget = min(budget, time.Until(deadline))
+	}
+	ctx, cancelSelection := context.WithTimeout(ctx, budget)
 	defer cancelSelection()
+	if QuotaEnforced(ctx) {
+		opts.Quota = selectionQuota(ctx)
+	}
 	filter = selectionFilterWithContext(ctx, filter)
 	for {
 		if ctx.Err() != nil {
@@ -638,6 +749,9 @@ func (h *Handler) nextRetryAccountWithGuard(ctx context.Context, affinityKey str
 		// waitForRetryAccountAvailableWithGuard 的排队等待只会白耗本次请求的重试预算。
 		// 混合原因（部分配额、部分容量 / 冷却 / 鉴权）不满足「全部因配额阻断」，
 		// 仍走既有排队与 503 路径。
+		if opts.Quota != nil && opts.Quota.Err() != nil {
+			return nil, "", auth.SessionAffinityGuard{}, quotaDenial(opts.Quota.Err())
+		}
 		if quotaErr := h.store.AntigravityQuotaGateExhaustion(affinityKey, apiKeyID, exclude, filter, preserveBinding, opts.Model); quotaErr != nil {
 			return nil, "", auth.SessionAffinityGuard{}, quotaErr
 		}
@@ -666,6 +780,9 @@ func (h *Handler) nextRetryAccountWithGuard(ctx context.Context, affinityKey str
 				return nil, "", auth.SessionAffinityGuard{}, ctx.Err()
 			}
 			if admissionErr != nil {
+				if opts.Quota != nil && opts.Quota.Err() != nil {
+					return nil, "", auth.SessionAffinityGuard{}, quotaDenial(opts.Quota.Err())
+				}
 				return nil, "", auth.SessionAffinityGuard{}, admissionErr
 			}
 		}

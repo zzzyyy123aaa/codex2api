@@ -825,7 +825,7 @@ func (db *DB) UpdateAccountCredentialsCAS(ctx context.Context, accountID, expect
 			return beginErr
 		}
 		defer tx.Rollback()
-		query := `SELECT credentials, credential_generation, credential_family_id FROM accounts WHERE id=$1 AND status <> 'deleted'`
+		query := `SELECT credentials, credential_generation, credential_family_id FROM accounts WHERE id=$1 AND COALESCE(type,'') <> 'provider_api' AND status <> 'deleted'`
 		if !db.isSQLite() {
 			query += ` FOR UPDATE`
 		}

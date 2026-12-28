@@ -17,6 +17,7 @@ import { useTranslation } from 'react-i18next'
 import { api } from '../api'
 import PageHeader from '../components/PageHeader'
 import OpsTabs from '../components/OpsTabs'
+import QuotaForecast from '../components/QuotaForecast'
 import StateShell from '../components/StateShell'
 import OpsHealthHero, { type OpsSamplePoint } from '../components/ops/OpsHealthHero'
 import OpsInfraDeck from '../components/ops/OpsInfraDeck'
@@ -148,6 +149,7 @@ export default function Operations() {
           }
         />
         <OpsTabs />
+        <QuotaForecast initial="decisions" />
 
         {overview ? (
           <div className="space-y-5">

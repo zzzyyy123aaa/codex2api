@@ -12,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 func TestAPIKeyWeeklyResetSQLite(t *testing.T) {
@@ -68,7 +70,7 @@ func runWeeklyResetSuite(t *testing.T, db *DB) {
 func newWeeklyResetKey(t *testing.T, db *DB) int64 {
 	t.Helper()
 	id, err := db.InsertAPIKeyWithOptions(context.Background(), APIKeyInput{
-		Name: "weekly reset test", Key: fmt.Sprintf("sk-weekly-reset-%d", time.Now().UnixNano()),
+		Name: "weekly reset test", Key: "sk-weekly-reset-" + uuid.NewString(),
 		QuotaLimit: 1000, QuotaUsed: 400,
 		Limits: APIKeyLimits{CostLimit5h: 150, CostLimit7d: 120, CostLimit30d: 480},
 	})

@@ -804,6 +804,7 @@ func responseEvent(eventType string, fields map[string]any) []byte {
 
 type chatToResponsesReader struct {
 	source       io.ReadCloser
+	quota        *QuotaSend
 	reader       *bufio.Reader
 	queue        bytes.Buffer
 	responseID   string
@@ -822,6 +823,9 @@ type chatToResponsesReader struct {
 	reasoningID      string
 	messageID        string
 	jsonResponse     bool
+	strictProvider   bool
+	providerChunkID  string
+	providerModel    string
 	refusalID        string
 	refusalIndex     int
 	refusal          strings.Builder
@@ -1006,8 +1010,21 @@ func chatFinishReasonStatus(reason string) string {
 }
 
 func (r *chatToResponsesReader) translate(data []byte) {
-	r.enqueueCreated()
 	chunk := gjson.ParseBytes(data)
+	if r.strictProvider && (!gjson.ValidBytes(data) || !r.validProviderChat(chunk)) {
+		r.rejectProviderChat()
+		return
+	}
+	if r.quota != nil {
+		// The compatible projection synthesizes zeroes for absent usage.
+		// Only native, syntactically valid frames are measurement evidence.
+		if gjson.ValidBytes(data) {
+			r.quota.observeNativeChat(chunk)
+		} else {
+			r.quota.observeNativeChat(gjson.Result{})
+		}
+	}
+	r.enqueueCreated()
 	if model := chunk.Get("model").String(); model != "" {
 		r.model = model
 	}
@@ -1178,6 +1195,13 @@ func (r *chatToResponsesReader) finishRefusal() map[string]any {
 }
 
 func (r *chatToResponsesReader) emitChatTerminal(status string) {
+	if r.strictProvider && r.lastTool != nil {
+		tool := r.lastTool
+		if tool.id == "" || tool.name.Len() == 0 || status == "completed" && !validProviderArgs(tool.arguments.String()) {
+			r.rejectProviderChat()
+			return
+		}
+	}
 	usage := r.usage
 	if usage == nil {
 		usage = map[string]any{"input_tokens": int64(0), "output_tokens": int64(0), "total_tokens": int64(0)}
@@ -1226,6 +1250,10 @@ func (r *chatToResponsesReader) emitChatTerminal(status string) {
 }
 
 func readSSEDataLine(reader *bufio.Reader) ([]byte, error) {
+	return readSSEDataLineForProvider(reader, false)
+}
+
+func readSSEDataLineForProvider(reader *bufio.Reader, strict bool) ([]byte, error) {
 	var data []byte
 	for {
 		line, err := readBoundedSSELine(reader, maxSSELineBytes)
@@ -1234,6 +1262,12 @@ func readSSEDataLine(reader *bufio.Reader) ([]byte, error) {
 		}
 		if len(line) > 0 {
 			line = bytes.TrimRight(line, "\r\n")
+			if strict && bytes.HasPrefix(line, []byte("event:")) {
+				switch strings.TrimSpace(string(line[len("event:"):])) {
+				case "error", "failed", "response.error", "response.failed", "response.cancelled":
+					return nil, errProviderStream
+				}
+			}
 			if bytes.HasPrefix(line, []byte("data:")) {
 				part := bytes.TrimSpace(bytes.TrimPrefix(line, []byte("data:")))
 				separator := 0
@@ -1283,7 +1317,7 @@ func (r *chatToResponsesReader) Read(p []byte) (int, error) {
 			}
 			continue
 		}
-		data, err := readSSEDataLine(r.reader)
+		data, err := readSSEDataLineForProvider(r.reader, r.strictProvider)
 		if err != nil {
 			if err == io.EOF && !r.terminal {
 				// 已收到 finish_reason 只是没等到 usage chunk:按挂起状态正常收尾,
@@ -1292,6 +1326,8 @@ func (r *chatToResponsesReader) Read(p []byte) (int, error) {
 					r.emitChatTerminal(r.pendingStatus)
 					break
 				}
+				// The downstream failure below is synthesized by the bridge.
+				r.quota.Interrupted()
 				r.enqueueCreated()
 				response := r.response("failed")
 				response["error"] = map[string]any{"code": ErrorCodeUpstreamStreamBreak, "message": "upstream stream interrupted before completion"}
@@ -1304,6 +1340,10 @@ func (r *chatToResponsesReader) Read(p []byte) (int, error) {
 		if bytes.Equal(data, []byte("[DONE]")) {
 			if r.pendingStatus != "" {
 				r.emitChatTerminal(r.pendingStatus)
+				continue
+			}
+			if r.strictProvider {
+				r.rejectProviderChat()
 				continue
 			}
 			if r.terminal {
@@ -1320,6 +1360,7 @@ func (r *chatToResponsesReader) Close() error { return r.source.Close() }
 
 type messagesToResponsesReader struct {
 	source     io.ReadCloser
+	quota      *QuotaSend
 	reader     *bufio.Reader
 	queue      bytes.Buffer
 	responseID string
@@ -1359,7 +1400,7 @@ type messagesResponseBlock struct {
 	emittedArguments   int
 }
 
-func newMessagesToResponsesReader(source io.ReadCloser, model string) io.ReadCloser {
+func newMessagesToResponsesReader(source io.ReadCloser, model string) *messagesToResponsesReader {
 	return &messagesToResponsesReader{
 		source: source, reader: bufio.NewReader(source),
 		responseID: "resp_" + uuid.NewString(), model: model, createdAt: time.Now().Unix(),
@@ -1704,6 +1745,13 @@ func (r *messagesToResponsesReader) enqueueReasoningDelta(block *messagesRespons
 
 func (r *messagesToResponsesReader) translate(data []byte) {
 	event := gjson.ParseBytes(data)
+	if r.quota != nil {
+		if gjson.ValidBytes(data) {
+			r.quota.observeNativeMessages(event)
+		} else {
+			r.quota.observeNativeMessages(gjson.Result{})
+		}
+	}
 	typeName := event.Get("type").String()
 	switch typeName {
 	case "message_start":
@@ -1895,6 +1943,7 @@ func (r *messagesToResponsesReader) Read(p []byte) (int, error) {
 		data, err := readSSEDataLine(r.reader)
 		if err != nil {
 			if err == io.EOF && !r.terminal {
+				r.quota.Interrupted()
 				response := r.response("failed")
 				response["error"] = map[string]any{"code": ErrorCodeUpstreamStreamBreak, "message": "upstream stream interrupted before completion"}
 				r.queue.Write(responseEvent("response.failed", map[string]any{"response": response}))
@@ -1910,6 +1959,42 @@ func (r *messagesToResponsesReader) Read(p []byte) (int, error) {
 
 func (r *messagesToResponsesReader) Close() error { return r.source.Close() }
 
+// The final JSON may have a different model, effort and size class from the
+// client request. Capture it before compression on every physical attempt.
+func protocolQuotaWire(ctx context.Context, account *auth.Account, baseURL, key string, protocol GrokProtocol) *QuotaWire {
+	if ctx.Value(quotaDemandKey{}) == nil {
+		return nil
+	}
+	account.Mu().RLock()
+	wire := captureQuotaRelayLocked(ctx, account, baseURL, key)
+	account.Mu().RUnlock()
+	if wire != nil {
+		switch protocol {
+		case GrokProtocolChatCompletions:
+			wire.protocol = "chat"
+		case GrokProtocolMessages:
+			wire.protocol = "messages"
+		case GrokProtocolResponses:
+			wire.protocol = "responses"
+		}
+	}
+	return wire
+}
+
+// Keep the quota closer outside decoding, projection and namespace rewriting.
+// A decoder may replace and close its input. Only the final caller's close
+// should interrupt observation, and the SSE consumer must still find the send.
+func rewriteProtocolBody(resp *http.Response, rewrite func(*QuotaSend)) {
+	if b, ok := resp.Body.(*quotaResponseBody); ok {
+		resp.Body = b.ReadCloser
+		rewrite(b.send)
+		b.ReadCloser = resp.Body
+		resp.Body = b
+		return
+	}
+	rewrite(nil)
+}
+
 func adaptGrokProtocolResponse(resp *http.Response, inbound, protocol GrokProtocol, model string, upstreamStreaming bool, upstreamBody []byte) {
 	if resp == nil || resp.Body == nil || resp.StatusCode < 200 || resp.StatusCode >= 300 || protocol == GrokProtocolResponses {
 		return
@@ -1920,16 +2005,21 @@ func adaptGrokProtocolResponse(resp *http.Response, inbound, protocol GrokProtoc
 	if !upstreamStreaming {
 		return
 	}
-	switch protocol {
-	case GrokProtocolChatCompletions:
-		reader := newChatToResponsesReader(resp.Body, model)
-		reader.jsonResponse = strings.EqualFold(strings.TrimSpace(strings.SplitN(resp.Header.Get("Content-Type"), ";", 2)[0]), "application/json")
-		reader.toolNames = chatBridgeToolNames(upstreamBody)
-		reader.serializeTools = auth.NormalizeGrokProtocol(string(inbound)) == GrokProtocolMessages
-		resp.Body = reader
-	case GrokProtocolMessages:
-		resp.Body = newMessagesToResponsesReader(resp.Body, model)
-	}
+	rewriteProtocolBody(resp, func(send *QuotaSend) {
+		switch protocol {
+		case GrokProtocolChatCompletions:
+			reader := newChatToResponsesReader(resp.Body, model)
+			reader.quota = send
+			reader.jsonResponse = strings.EqualFold(strings.TrimSpace(strings.SplitN(resp.Header.Get("Content-Type"), ";", 2)[0]), "application/json")
+			reader.toolNames = chatBridgeToolNames(upstreamBody)
+			reader.serializeTools = auth.NormalizeGrokProtocol(string(inbound)) == GrokProtocolMessages
+			resp.Body = reader
+		case GrokProtocolMessages:
+			reader := newMessagesToResponsesReader(resp.Body, model)
+			reader.quota = send
+			resp.Body = reader
+		}
+	})
 	resp.Header.Set("Content-Type", "text/event-stream")
 	resp.Header.Del("Content-Length")
 	resp.ContentLength = -1
@@ -2236,7 +2326,6 @@ func ExecuteGrokProtocolRequest(ctx context.Context, account *auth.Account, inbo
 		return nil, ErrBadRequest("Grok protocol conversion failed: " + err.Error())
 	}
 	baseURL, bearer := account.GrokCredentials()
-	_ = baseURL
 	if route.Endpoint == "" || bearer == "" {
 		return nil, ErrNoAvailableAccount()
 	}
@@ -2302,14 +2391,15 @@ func ExecuteGrokProtocolRequest(ctx context.Context, account *auth.Account, inbo
 		if err := ConsumeAPIKeyModelRequestQuota(ctx, quotaModel); err != nil {
 			return nil, err
 		}
-		resp, doErr := doTracedUpstreamRequest(getPooledClient(account, proxyURL), req, account, proxyURL)
+		wire := protocolQuotaWire(ctx, account, baseURL, bearer, route.Protocol)
+		resp, doErr := wire.doHTTP(getPooledClient(account, proxyURL), req, account, proxyURL, payload)
 		if doErr != nil {
 			if shouldRecyclePooledClient(doErr) {
 				recyclePooledClient(account, proxyURL)
 			}
 			return nil, ErrUpstream(0, "请求 Grok 上游失败", doErr)
 		}
-		decodeGrokResponseEncoding(resp)
+		rewriteProtocolBody(resp, func(*QuotaSend) { decodeGrokResponseEncoding(resp) })
 		return resp, nil
 	}
 	resp, err := send(preflight.Body, "")
@@ -2357,7 +2447,9 @@ func ExecuteGrokProtocolRequest(ctx context.Context, account *auth.Account, inbo
 	}
 	if len(preflight.Aliases) > 0 && resp.Body != nil {
 		streaming := strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "event-stream")
-		resp.Body = newGrokNamespaceReverser(resp.Body, streaming, preflight.Aliases)
+		rewriteProtocolBody(resp, func(*QuotaSend) {
+			resp.Body = newGrokNamespaceReverser(resp.Body, streaming, preflight.Aliases)
+		})
 		resp.Header.Del("Content-Length")
 		resp.ContentLength = -1
 	}

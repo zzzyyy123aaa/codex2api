@@ -242,7 +242,7 @@ func TestPromptIntelligenceReviewProviderUsesBoundedParallelKeys(t *testing.T) {
 	}
 	startedAt := time.Now()
 	output, err := callPromptIntelligenceReviewProviderWithPolicy(
-		context.Background(), cfg, cfg.Model, "system", "input", 2*time.Second, 3,
+		context.Background(), cfg, cfg.Model, "system", "input", 2*time.Second, 3, adminReviewTransport{},
 	)
 	if err != nil || !strings.Contains(output, `"decision":"no_change"`) {
 		t.Fatalf("output=%q err=%v", output, err)
@@ -275,7 +275,7 @@ func TestPromptIntelligenceReviewProviderHasIndependentTotalTimeout(t *testing.T
 	}
 	startedAt := time.Now()
 	_, err := callPromptIntelligenceReviewProviderWithPolicy(
-		context.Background(), cfg, cfg.Model, "system", "input", 100*time.Millisecond, 3,
+		context.Background(), cfg, cfg.Model, "system", "input", 100*time.Millisecond, 3, adminReviewTransport{},
 	)
 	if err == nil || !strings.Contains(err.Error(), "超过 100ms") {
 		t.Fatalf("err=%v", err)

@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"errors"
 	"image"
@@ -35,10 +36,28 @@ func nativeImageTurnID(headers http.Header) string {
 
 func (h *Handler) executeNativeImagesRequest(c *gin.Context, account *auth.Account, proxyURL, path, sentModel, turnID string, body []byte) (*http.Response, error) {
 	ctx := c.Request.Context()
+	if h.store.QuotaPaced() != QuotaEnforced(ctx) {
+		return nil, QuotaAdmissionDenied("policy_changed")
+	}
 	token, accountID := account.CodexOAuthCredentials()
 	if token == "" {
 		return nil, ErrNoAvailableAccount()
 	}
+	// Match both values returned by the OAuth-only accessor to the credential
+	// snapshot before building headers. A refresh cannot relabel an old token.
+	account.Mu().RLock()
+	wire := CaptureQuotaWireLocked(ctx, account)
+	if wire != nil {
+		ref := auth.QuotaCredentialRef(database.CodexBearer{
+			ID: account.DBID, Generation: account.CredentialGeneration, AccountID: account.AccountID, Workspace: accountID,
+		})
+		if strings.TrimSpace(account.AccessToken) != token || ref != wire.ref {
+			account.Mu().RUnlock()
+			return nil, QuotaAdmissionDenied("credential_changed")
+		}
+		wire.model = quotaLabel(sentModel)
+	}
+	account.Mu().RUnlock()
 	egress := ResolveCodexRequestEgress(ctx, account, CodexBaseURL+path, requestProxyURL(ctx, proxyURL), false)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, egress.URL, bytes.NewReader(body))
 	if err != nil {
@@ -83,8 +102,11 @@ func (h *Handler) executeNativeImagesRequest(c *gin.Context, account *auth.Accou
 	// A redirect must not redirect this credential or repeat a submitted image operation.
 	client := *egress.Client()
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	resp, err := doTracedUpstreamRequest(&client, req, account, proxyURL)
+	resp, err := wire.doHTTP(&client, req, account, proxyURL, body)
 	if err != nil {
+		if IsQuotaAdmissionError(err) {
+			return nil, err
+		}
 		if shouldRecyclePooledClient(err) {
 			recycleRequestClient(ctx, account, proxyURL)
 		}
@@ -151,9 +173,12 @@ func (h *Handler) forwardNativeImagesRequest(c *gin.Context, inboundEndpoint, se
 		return
 	}
 	defer h.ReleaseAPIKeyScopeConcurrency(c)
-	ctx := c.Request.Context()
-	apiKeyID := requestAPIKeyID(c)
 	identity := resolveRequestSessionIdentity(c.Request.Header, nil)
+	h.recordRoutedArrival(c, identity, "images", sentModel, "", len(body))
+	defer finishHTTPDemand(c)
+	ctx := c.Request.Context()
+	defer releaseQuotaSelection(ctx)
+	apiKeyID := requestAPIKeyID(c)
 	preferred := h.imageDispatchFilter(c, sentModel, identity, func(account *auth.Account) bool {
 		return nativeImagesOAuthAccount(account) && auth.IsPlusOrHigherPlan(account.GetPlanType())
 	})
@@ -163,6 +188,27 @@ func (h *Handler) forwardNativeImagesRequest(c *gin.Context, inboundEndpoint, se
 	var generalRetries, rateRetries int
 	turnID := nativeImageTurnID(c.Request.Header)
 	selectAccount := func() (*auth.Account, string, error) {
+		if h.store.QuotaPaced() || QuotaEnforced(ctx) {
+			if !h.store.QuotaPaced() || !QuotaEnforced(ctx) {
+				return nil, "", QuotaAdmissionDenied("policy_changed")
+			}
+			// Prefer a ready Plus account, then consider all eligible OAuth
+			// accounts under the same original deadline and hard exclusions.
+			releaseQuotaSelection(ctx)
+			selectionCtx, cancel := context.WithDeadline(ctx, quotaDemandFrom(ctx).flow.deadline)
+			defer cancel()
+			opts := auth.SelectionOptions{Policy: dispatchPolicyForModel(sentModel), Model: sentModel, Quota: selectionQuota(selectionCtx)}
+			a, route, _ := h.store.NextForSessionWithDispatchGuardForProvider(opts, "", apiKeyID, excluded, preferred)
+			if a != nil || opts.Quota.Err() != nil {
+				return a, route, quotaDenial(opts.Quota.Err())
+			}
+			exclusions := newRetryAccountExclusions()
+			for id := range excluded {
+				exclusions.MarkHard(id)
+			}
+			a, route, _, err := h.nextRetryAccountForSessionWithDispatchGuard(selectionCtx, "", apiKeyID, exclusions, eligible, opts)
+			return a, route, err
+		}
 		account, stickyProxy := h.nextImageAccountWithFilters(apiKeyID, excluded, preferred, eligible)
 		if account == nil && h.accountPoolConcurrencySaturated(apiKeyID, excluded, eligible, dispatchPolicyForModel(sentModel)) {
 			return h.waitForRetryAccountAvailable(ctx, "", apiKeyID, excluded, eligible, false, dispatchPolicyForModel(sentModel))
@@ -208,6 +254,12 @@ func (h *Handler) forwardNativeImagesRequest(c *gin.Context, inboundEndpoint, se
 			if quotaErr := apiKeyModelRequestError(err); quotaErr != nil {
 				input.StatusCode, input.ErrorMessage = quotaErr.status, quotaErr.Error()
 			}
+			var admission *admissionError
+			if errors.As(err, &admission) && admission.reason == "write_unknown" {
+				input.UpstreamEndpoint = "/backend-api/codex" + path
+				input.UpstreamErrorKind = "write_unknown"
+				applyNativeImageModelObservation(input, sentModel, nil)
+			}
 			var upstreamErr *Error
 			if errors.As(err, &upstreamErr) && upstreamErr.Code == ErrorCodeUpstreamError {
 				input.UpstreamEndpoint = "/backend-api/codex" + path
@@ -225,6 +277,15 @@ func (h *Handler) forwardNativeImagesRequest(c *gin.Context, inboundEndpoint, se
 		input.UpstreamEndpoint = "/backend-api/codex" + path
 		applyNativeImageModelObservation(input, sentModel, nil)
 		out, readErr := readAllLimited(resp.Body, maxUpstreamResponseBodyBytes)
+		if readErr == nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			// EOF without a valid Images JSON response is not proof that the
+			// operation failed. Close as interrupted and never send it again.
+			if QuotaEnforced(ctx) && (!gjson.ValidBytes(out) || !jsonbody.GetView(out, "data").IsArray()) {
+				readErr = io.ErrUnexpectedEOF
+			} else {
+				quotaSendForReader(resp.Body).observeJSON(out)
+			}
+		}
 		resp.Body.Close()
 		input.StatusCode, input.DurationMs = resp.StatusCode, int(time.Since(start).Milliseconds())
 		input.ImagegenRequestID = strings.TrimSpace(resp.Header.Get("X-Codex-Imagegen-Request-Id"))
@@ -267,11 +328,12 @@ func (h *Handler) forwardNativeImagesRequest(c *gin.Context, inboundEndpoint, se
 		// A transport break or generic 5xx can follow accepted, billed work. Only
 		// rotate after an explicit rejection and never submit twice to the same account.
 		rejected := resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusUnauthorized
-		if ctx.Err() == nil && attempt < maxImageAttempts && rejected && shouldRetryHTTPStatus(resp.StatusCode, out, &generalRetries, &rateRetries, maxRetries, maxRateRetries) {
+		if ctx.Err() == nil && attempt < maxImageAttempts && rejected && quotaHTTPRetryAllowed(c, resp.StatusCode) && shouldRetryHTTPStatus(resp.StatusCode, out, &generalRetries, &rateRetries, maxRetries, maxRateRetries) {
 			excluded[account.ID()] = true
 			// Keep the last actual HTTP status and IDs when no replacement is
 			// available (including a queue rejection during failover).
-			account, stickyProxy, _ = selectAccount()
+			account, stickyProxy, selectionErr = selectAccount()
+			demandSelectionError(ctx, selectionErr)
 			input.IsRetryAttempt = account != nil
 		}
 		h.logUsageForRequest(c, input)

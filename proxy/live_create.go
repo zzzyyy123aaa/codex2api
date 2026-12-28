@@ -28,6 +28,10 @@ type liveCreateState struct {
 
 // LiveCreate 选中账号后通过共享服务生成证明，并冻结成功建连的出站结果。
 func (h *Handler) LiveCreate(c *gin.Context) {
+	if h.store.QuotaPaced() {
+		sendAPIKeyModelRequestQuotaError(c, QuotaAdmissionDenied("unsupported_transport"))
+		return
+	}
 	if !liveRequireAllowLive(c) {
 		return
 	}

@@ -39,6 +39,10 @@ const (
 // RealtimeWebSocket accepts standard Realtime text events from NewAPI and
 // translates each response.create turn into a Responses WebSocket turn.
 func (h *Handler) RealtimeWebSocket(c *gin.Context) {
+	if h.store.QuotaPaced() {
+		sendAPIKeyModelRequestQuotaError(c, QuotaAdmissionDenied("unsupported_transport"))
+		return
+	}
 	if !isResponsesWebSocketUpgradeRequest(c.Request) {
 		api.SendErrorWithStatus(c, api.NewAPIError(
 			api.ErrCodeInvalidRequest,

@@ -54,6 +54,9 @@ func intelligenceAccountChannel(account *auth.Account) string {
 // or application-level retry. The detector context freezes the measurement prompt
 // and model against user payload rules; identity/fingerprint/timezone still apply.
 func (h *Handler) executeIntelligenceCheck(ctx context.Context, account *auth.Account, model, effort, prompt string) (result intelligenceExecution) {
+	if h.adminInferenceBlocked() {
+		return intelligenceExecution{Interrupted: true, Error: errUnmeteredInference.Error()}
+	}
 	if account == nil {
 		return intelligenceExecution{Interrupted: true, Error: "配置错误：该账号渠道不支持降智检测"}
 	}

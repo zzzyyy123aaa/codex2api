@@ -423,14 +423,15 @@ func ExecuteOpenCodeProtocolRequest(ctx context.Context, account *auth.Account, 
 	applyOpenCodeRequestHeaders(req, route, cfg, headers, upstreamStream, inboundBody, responsesBody, outboundBody)
 	applyUpstreamHeaderOverrides(req)
 
-	resp, doErr := doTracedUpstreamRequest(getPooledClient(account, proxyURL), req, account, proxyURL)
+	wire := protocolQuotaWire(ctx, account, cfg.BaseURL, cfg.APIKey, route.Protocol)
+	resp, doErr := wire.doHTTP(getPooledClient(account, proxyURL), req, account, proxyURL, outboundBody)
 	if doErr != nil {
 		if shouldRecyclePooledClient(doErr) {
 			recyclePooledClient(account, proxyURL)
 		}
 		return nil, ErrUpstream(0, "请求 OpenCode 上游失败", doErr)
 	}
-	decodeGrokResponseEncoding(resp)
+	rewriteProtocolBody(resp, func(*QuotaSend) { decodeGrokResponseEncoding(resp) })
 
 	if route.Native && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		if resp.Header == nil {

@@ -246,7 +246,9 @@ func TestScopedReauthPaths(t *testing.T) {
 		if until, ok := reloadCtx.Deadline(); !ok || time.Until(until) > 5*time.Second {
 			t.Fatal("reload is not bounded")
 		}
-		execAdminOutputGuardTestSQLite(t, dbPath, "ALTER TABLE account_group_members RENAME TO unavailable_members")
+		// The committed grant also queues an account event. Allow its
+		// SQLite writer to finish before injecting the group-read failure.
+		execAdminOutputGuardTestSQLite(t, dbPath+"?_pragma=busy_timeout(3000)", "ALTER TABLE account_group_members RENAME TO unavailable_members")
 	}}
 	before := row.CredentialGeneration
 	if got := call("POST", complete, key, begin(), 200); got != fmt.Sprintf(`{"id":%d,"reload_pending":true}`, id) {

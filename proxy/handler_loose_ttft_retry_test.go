@@ -21,10 +21,24 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func acceptAttemptTelemetry(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method == http.MethodPost {
+		switch r.URL.Path {
+		case "/test/https/chatgpt.com/backend-api/codex/analytics-events/events", "/test/https/ab.chatgpt.com/otlp/v1/metrics":
+			w.WriteHeader(http.StatusNoContent)
+			return true
+		}
+	}
+	return false
+}
+
 func newAttemptSequenceSSEServer(t *testing.T, attempts [][]string) (*httptest.Server, *atomic.Int32) {
 	t.Helper()
 	var calls atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if acceptAttemptTelemetry(w, r) {
+			return
+		}
 		attempt := int(calls.Add(1)) - 1
 		if attempt >= len(attempts) {
 			attempt = len(attempts) - 1
@@ -41,7 +55,10 @@ func newAttemptSequenceSSEServer(t *testing.T, attempts [][]string) (*httptest.S
 func newAttemptSequenceRawSSEServer(t *testing.T, attempts [][]string) (*httptest.Server, *atomic.Int32) {
 	t.Helper()
 	var calls atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if acceptAttemptTelemetry(w, r) {
+			return
+		}
 		attempt := int(calls.Add(1)) - 1
 		if attempt >= len(attempts) {
 			attempt = len(attempts) - 1
@@ -53,6 +70,40 @@ func newAttemptSequenceRawSSEServer(t *testing.T, attempts [][]string) (*httptes
 	}))
 	t.Cleanup(server.Close)
 	return server, &calls
+}
+
+// The process-wide telemetry worker can drain a previous test's metrics
+// into a new Resin server between two inference attempts.
+func TestAttemptSequenceIsolatesResinTelemetry(t *testing.T) {
+	for _, fixture := range []struct {
+		name   string
+		server func(*testing.T, [][]string) (*httptest.Server, *atomic.Int32)
+	}{{"sse", newAttemptSequenceSSEServer}, {"raw", newAttemptSequenceRawSSEServer}} {
+		t.Run(fixture.name, func(t *testing.T) {
+			s, count := fixture.server(t, [][]string{{"first"}, {"second"}})
+			const responses = "/test/https/chatgpt.com/backend-api/codex/responses"
+			for _, req := range []struct{ path, body string }{
+				{"/test/https/chatgpt.com/backend-api/codex/analytics-events/events", ""},
+				{responses, "first"},
+				{"/test/https/ab.chatgpt.com/otlp/v1/metrics", ""},
+				{responses, "second"},
+			} {
+				resp, err := s.Client().Post(s.URL+req.path, "application/json", strings.NewReader("{}"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				b, err := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				if err != nil || req.body == "" && resp.StatusCode != http.StatusNoContent ||
+					req.body != "" && (resp.StatusCode != http.StatusOK || !bytes.Contains(b, []byte(req.body))) {
+					t.Errorf("wrong sequence for %s: status %d, err %v", req.path, resp.StatusCode, err)
+				}
+			}
+			if got := count.Load(); got != 2 {
+				t.Fatalf("got %d inference attempts, want 2", got)
+			}
+		})
+	}
 }
 
 func enableLooseResponseFailedContinuousRetry(t *testing.T) {

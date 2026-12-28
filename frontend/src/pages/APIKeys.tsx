@@ -19,6 +19,7 @@ import ChipInput from "../components/ChipInput";
 import Modal from "../components/Modal";
 import ChannelLogo from "../components/ChannelLogo";
 import PageHeader from "../components/PageHeader";
+import ResourceDashboard from "../components/ResourceDashboard";
 import { SegmentedTabs } from "../components/SegmentedTabs";
 import StateShell from "../components/StateShell";
 import { GlideMenu, ValuePill } from "@/components/ui/beautiful";
@@ -1450,6 +1451,7 @@ export default function APIKeys() {
           }
           actions={
             <>
+              <ResourceDashboard view="routes" keys={keys.map(({ id, name }) => ({ id, name }))} />
               <Button
                 variant="outline"
                 disabled={!canResetAllQuotas}

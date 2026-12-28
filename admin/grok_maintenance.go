@@ -42,6 +42,9 @@ func (h *Handler) runGrokMaintenanceQueue(ctx context.Context, kind string, limi
 	owner := "grok-" + uuid.NewString()
 	runGrokQueueLoop(ctx, kind, limit,
 		func(ctx context.Context, slots int) ([]database.MaintenanceJob, error) {
+			if kind == database.MaintenanceJobGrokCapability && h.adminInferenceBlocked() {
+				return nil, nil
+			}
 			return h.db.ClaimMaintenanceJobs(ctx, kind, owner, time.Now(), grokMaintenanceLease, slots)
 		},
 		func(ctx context.Context, job database.MaintenanceJob) error {

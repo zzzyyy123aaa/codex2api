@@ -7,8 +7,10 @@ export { mergeAccountLiveState }
 
 export function useAccountLiveState(
   ids: number[],
-  apply: (response: AccountLiveStateResponse) => void,
+  apply: (response: AccountLiveStateResponse, quotaRequested?: boolean) => void,
   enabled = true,
+  quota = false,
+  quotaError?: (failed: boolean) => void,
 ) {
   const idsKey = useMemo(() => ids.join(','), [ids])
 
@@ -34,9 +36,14 @@ export function useAccountLiveState(
         const response = await api.getAccountLiveState(
           idsKey.split(',').map(Number),
           current.signal,
+          quota,
         )
-        if (!stopped && !current.signal.aborted) apply(response)
+        if (!stopped && !current.signal.aborted) {
+          apply(response, quota)
+          if (quota) quotaError?.(false)
+        }
       } catch {
+        if (!stopped && quota) quotaError?.(true)
         // The next tick retries; live counters must never disrupt the page.
       } finally {
         window.clearTimeout(timeout)
@@ -50,5 +57,5 @@ export function useAccountLiveState(
       controller?.abort()
       if (timer !== undefined) window.clearTimeout(timer)
     }
-  }, [apply, enabled, idsKey])
+  }, [apply, enabled, idsKey, quota, quotaError])
 }

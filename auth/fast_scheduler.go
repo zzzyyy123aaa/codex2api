@@ -514,6 +514,9 @@ func (s *FastScheduler) acquireExcludingWithDispatch(apiKeyID int64, exclude map
 	var stats fastSelectionStats
 	lockStarted := time.Now()
 	s.mu.Lock()
+	// The quota path is owned by Store.nextPaced. This index lacks the
+	// logical request ID and the quote, so its prefix scan and out-of-lock
+	// acquisition callback must not be able to bypass the ledger.
 	stats.lockWait = time.Since(lockStarted)
 	metrics := s.metrics
 	defer func() {
@@ -527,7 +530,9 @@ func (s *FastScheduler) acquireExcludingWithDispatch(apiKeyID int64, exclude map
 	}()
 
 	for {
-		if stats.restarts >= fastSchedulerMaxConcurrentRestarts {
+		// A slow filter runs outside the lock. A restart after a mode
+		// change must recheck the boundary before scanning again.
+		if s.schedulerMode == SchedulerModeQuotaPaced || stats.restarts >= fastSchedulerMaxConcurrentRestarts {
 			return nil
 		}
 		s.ensureSortedLocked()

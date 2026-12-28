@@ -114,6 +114,9 @@ func installClaudeBoundaryTransport(t *testing.T, account *auth.Account, transpo
 	t.Helper()
 	key := clientPoolKey(account, "", codexTransportModeFromEnv())
 	entry := &poolEntry{client: &http.Client{Transport: transport}}
+	// Match production initialization. The periodic sweep can run before
+	// the first checkout, when a zero lastUsed would evict the mock.
+	entry.touch()
 	previous, existed := clientPool.Load(key)
 	clientPool.Store(key, entry)
 	t.Cleanup(func() {
@@ -123,6 +126,21 @@ func installClaudeBoundaryTransport(t *testing.T, account *auth.Account, transpo
 			clientPool.Delete(key)
 		}
 	})
+}
+
+func TestClaudeBoundaryTransportSurvivesFirstSweep(t *testing.T) {
+	t.Setenv("CODEX_TRANSPORT_MODE", "standard")
+	a := &auth.Account{DBID: 913407, UpstreamType: auth.UpstreamClaude}
+	installClaudeBoundaryTransport(t, a, func(*http.Request) (*http.Response, error) {
+		t.Fatal("a sweep must not dispatch requests")
+		return nil, nil
+	})
+	key := clientPoolKey(a, "", codexTransportModeFromEnv())
+	before, ok := clientPool.Load(key)
+	evictExpiredClients()
+	if after, exists := clientPool.Load(key); !ok || !exists || after != before {
+		t.Fatal("newly installed mock evicted before its first checkout")
+	}
 }
 
 func TestClaudeOutboundIdentityMatchesAcrossSelectedAccounts(t *testing.T) {

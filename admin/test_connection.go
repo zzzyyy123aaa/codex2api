@@ -115,6 +115,9 @@ func (h *Handler) TestConnection(c *gin.Context) {
 }
 
 func (h *Handler) testConnection(c *gin.Context, quality *qualityTestRequest) {
+	if h.rejectUnmeteredInference(c) {
+		return
+	}
 	idStr := c.Param("id")
 	id, err := strconv.ParseInt(idStr, 10, 64)
 	if err != nil {
@@ -221,6 +224,9 @@ func (h *Handler) testConnection(c *gin.Context, quality *qualityTestRequest) {
 	usageEndpoint := connectionTestEndpoint(account)
 	usageEffort := connectionTestReasoningEffort(payload)
 
+	if h.rejectUnmeteredInference(c) {
+		return
+	}
 	// 设置 SSE 响应头
 	c.Header("Content-Type", "text/event-stream")
 	c.Header("Cache-Control", "no-cache")
@@ -1273,6 +1279,9 @@ func antigravityModelVersion(model string) float64 {
 // AT 过期就把号标成未授权；allowRefresh=false（回收站临时账号）不回写凭据。
 func (h *Handler) executeAntigravityConnectionTest(ctx context.Context, account *auth.Account, model string, payload []byte, proxyURL string, allowRefresh bool) (*http.Response, error) {
 	validateDisabledModel := func() error {
+		if h.adminInferenceBlocked() {
+			return errUnmeteredInference
+		}
 		if proxy.AntigravityDisabledModel(model) {
 			_, err := antigravityConnectionTestModel(account, model)
 			return err
@@ -1422,6 +1431,9 @@ func resolveBatchTestAccounts(store *auth.Store, ids *[]int64) ([]*auth.Account,
 // BatchTest 批量测试账号连接；未传 ids 时测试所有账号，传 ids 时仅测试指定账号。
 // POST /api/admin/accounts/batch-test
 func (h *Handler) BatchTest(c *gin.Context) {
+	if h.rejectUnmeteredInference(c) {
+		return
+	}
 	var req batchTestRequest
 	if c.Request.Body != nil && c.Request.ContentLength != 0 {
 		if err := c.ShouldBindJSON(&req); err != nil {
@@ -1456,6 +1468,9 @@ func (h *Handler) BatchTest(c *gin.Context) {
 // 账号以临时对象构建，不参与调度，测试结果不回写任何账号状态。
 // POST /api/admin/accounts/recycle-bin/batch-test
 func (h *Handler) RecycleBinBatchTest(c *gin.Context) {
+	if h.rejectUnmeteredInference(c) {
+		return
+	}
 	var req batchTestRequest
 	if c.Request.Body != nil && c.Request.ContentLength != 0 {
 		if err := c.ShouldBindJSON(&req); err != nil {
@@ -1700,6 +1715,9 @@ func (h *Handler) emitBatchTestProgress(
 }
 
 func (h *Handler) runSingleBatchTest(ctx context.Context, acc *auth.Account) (string, string) {
+	if h.adminInferenceBlocked() {
+		return "failed", errUnmeteredInference.Error()
+	}
 	testCtx, cancel := context.WithTimeout(ctx, batchTestAccountTimeout)
 	defer cancel()
 	if acc == nil {
@@ -1727,6 +1745,9 @@ func (h *Handler) runSingleBatchTest(ctx context.Context, acc *auth.Account) (st
 		return status, msg
 	}
 
+	if h.adminInferenceBlocked() {
+		return "failed", errUnmeteredInference.Error()
+	}
 	testModel, modelErr := h.connectionTestModelForAccount(testCtx, acc, "")
 	if modelErr != nil {
 		if msg, ok := batchTestContextFailure(testCtx, modelErr); ok {
@@ -1868,6 +1889,9 @@ func (h *Handler) runSingleBatchTest(ctx context.Context, acc *auth.Account) (st
 // 全程不调用任何会回写账号/调度状态的方法（MarkError/MarkCooldown/
 // RecordManualTestSuccess 等），测试结果仅用于展示。
 func (h *Handler) runRecycleBinSingleTest(ctx context.Context, acc *auth.Account) (string, string) {
+	if h.adminInferenceBlocked() {
+		return "failed", errUnmeteredInference.Error()
+	}
 	testCtx, cancel := context.WithTimeout(ctx, batchTestAccountTimeout)
 	defer cancel()
 	if acc == nil {

@@ -845,6 +845,10 @@ func grokMediaVideoRef(value gjson.Result) ([]byte, bool) {
 }
 
 func (h *Handler) grokVideoCreate(c *gin.Context, operation string) {
+	if h.store.QuotaPaced() {
+		sendAPIKeyModelRequestQuotaError(c, QuotaAdmissionDenied("unsupported_transport"))
+		return
+	}
 	inboundEndpoint := "/v1/videos/" + operation
 	rawBody, err := readRawRequestBody(c)
 	if err != nil {

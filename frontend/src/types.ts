@@ -470,7 +470,59 @@ export interface SubscriptionRefreshResponse {
   subscription_expires_at?: ISODateString
 }
 
+export interface QuotaPolicy {
+ version:number
+ quota_mode:'off'|'observe'|'enforce'
+ refresh_preflight:boolean
+ refresh_replay:boolean
+ short_target:number
+ long_target:number
+ reserve:number
+ burst:number
+ sample_ttl_seconds:number
+ queue_seconds:number
+ planner_enabled:boolean
+ horizon_hours:number
+ recalc_minutes:number
+ stress_scenarios:string[]
+ fallback:'weighted'|'early_reset'
+ subjects:string[]
+}
+export type QuotaSettings = {
+ scheduler_mode:string; quota_policy:QuotaPolicy; applied_version:number
+ instances:{instance_id:string;version:number;capability:number;last_seen:string}[]|null
+}
+export type QuotaWindow = {
+ valid_until?:string|null
+ dimension:string; source:string; threshold_source:string; stale:boolean
+ used:number|null; pending:number|null; remaining:number|null; credit:number|null
+ target:number|null; age_sec:number|null; cost:number|null; pace:number|null; fast:number|null; slow:number|null
+ hit:string|null; reset:string|null; early_minutes:number|null; last_observed_residual:number|null
+}
+export type QuotaAccountLive = {
+ as_of:string; version:number; subject?:string; reason:string; bottleneck:string; windows:QuotaWindow[]
+ next:string|null; weight:number|null; concurrency:number|null; pending_age_sec:number|null
+}
+export type QuotaForecastData = {
+ plan_policy_version?:number
+ active:boolean; version?:number; policy_version:number; reason:string; fallback:string
+ as_of?:string; expires_at?:string; k?:number; nominal_gap?:number; stress_gap?:number; early_ratio?:number
+ last_error?:{Start:string; End:string; Actual:number; Forecast:number; Delta:number}
+ stress?:{K:number;Nominal:number;Traffic:number;Cost:number;Outage:number}[];stress_enabled?:string[]
+ resets?:{at:string; window:string}[]|null
+ hours:{at:string; demand:number; sent:number; gap:number; arrivals:number}[]
+}
+export type QuotaDecisions = {
+ as_of:string; policy_version:number; total:number
+ metrics:{coalesced_ratio?:number; waiters:number; oauth_calls:number; queue_p95_upper_ms:number|null
+ activity?:{sent:number; success:number; timeout:number; unknown:number}
+ channels?:Record<string,{p95_ms:number;success_ratio:number;samples:number}>}
+ decisions:{at:string;account_id:number;stage:string;source:string;reason:string;secondary?:string;upstream:boolean;dimension?:string;subject_policy_version?:number
+ wait_ms:number|null;action:string;turn:string;attempt:string;policy_version:number;route_version:number}[]
+}
+
 export interface AccountRow {
+  quota?: QuotaAccountLive
   codex_last_refresh_at?: string
   codex_refresh_error?: string
   claude_last_refresh_at?: string
@@ -765,6 +817,7 @@ export interface AccountPageStatsResponse {
 
 export interface AccountLiveStateResponse {
   accounts: Record<string, {
+    quota?: QuotaAccountLive
     active_requests: number
     occupied_requests: number
     // 调度器当前实际执行的并发上限与配置值；旧后端不返回时保留列表里的值。
@@ -2361,6 +2414,7 @@ export interface CodexEgressSummary {
 }
 
 export interface SystemSettings {
+  quota_policy?: QuotaPolicy
   site_name: string
   site_logo: string
   background_image: string

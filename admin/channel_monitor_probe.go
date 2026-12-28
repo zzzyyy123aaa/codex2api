@@ -225,6 +225,13 @@ func (h *Handler) probeResponsesChannel(ctx context.Context, account *auth.Accou
 		Model:     strings.TrimSpace(model),
 		CheckedAt: checkedAt,
 	}
+	if h.adminInferenceBlocked() {
+		// Advance the health schedule without recording an upstream failure.
+		// The independent read-only billing check must remain eligible.
+		result.Status = database.ChannelMonitorStatusUnknown
+		result.Message = errUnmeteredInference.Error()
+		return result
+	}
 	if !isTextConnectionModel(result.Model) {
 		result.Message = "未配置可用的文本探测模型"
 		return result

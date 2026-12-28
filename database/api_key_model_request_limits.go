@@ -221,63 +221,119 @@ func (db *DB) ConsumeAPIKeyModelRequest(ctx context.Context, keyID int64, reques
 			return nil, nil
 		}
 	}
-	var exhausted *APIKeyModelRequestExhaustion
 	err := db.withWriteTx(ctx, func(tx *sql.Tx) error {
 		current, err := db.lockAPIKeyLimits(ctx, tx, keyID)
 		if err != nil {
 			return err
 		}
-		rules, err = NormalizeAPIKeyModelRequestLimits(current.ModelRequestLimits)
-		if err != nil {
-			return err
-		}
-		sort.Slice(rules, func(i, j int) bool { return rules[i].ID < rules[j].ID })
-		type charge struct {
-			rule       APIKeyModelRequestLimit
-			start, end time.Time
-		}
-		charges := make([]charge, 0, len(rules))
-		for _, rule := range rules {
-			if !MatchAPIKeyModelRequestLimit(rule.Model, effectiveModel) {
-				continue
-			}
-			var exists int
-			err := tx.QueryRowContext(ctx, `SELECT 1 FROM api_key_model_request_ledger WHERE api_key_id=$1 AND rule_id=$2 AND request_id=$3`, keyID, rule.ID, requestID).Scan(&exists)
-			if err == nil {
-				continue
-			}
-			if !errors.Is(err, sql.ErrNoRows) {
-				return err
-			}
-			start, end, err := APIKeyModelRequestWindow(rule, now)
-			if err != nil {
-				return err
-			}
-			var used int64
-			err = tx.QueryRowContext(ctx, `SELECT used_requests FROM api_key_model_request_counters WHERE api_key_id=$1 AND rule_id=$2 AND window_start=$3`, keyID, rule.ID, start.Unix()).Scan(&used)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return err
-			}
-			if used >= rule.MaxRequests {
-				exhausted = &APIKeyModelRequestExhaustion{modelRequestUsage(rule, used, start, end)}
-				return exhausted
-			}
-			charges = append(charges, charge{rule: rule, start: start, end: end})
-		}
-		for _, item := range charges {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO api_key_model_request_counters (api_key_id,rule_id,window_start,reset_at,used_requests) VALUES ($1,$2,$3,$4,1) ON CONFLICT (api_key_id,rule_id,window_start) DO UPDATE SET used_requests=api_key_model_request_counters.used_requests+1`, keyID, item.rule.ID, item.start.Unix(), item.end.Unix()); err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO api_key_model_request_ledger (api_key_id,rule_id,request_id,window_start,created_at) VALUES ($1,$2,$3,$4,$5)`, keyID, item.rule.ID, requestID, item.start.Unix(), now.Unix()); err != nil {
-				return err
-			}
-		}
-		return nil
+		return modelRequestQuotaTx(ctx, tx, current, keyID, requestID, effectiveModel, "", now, "", nil)
 	})
-	if exhausted != nil && errors.Is(err, exhausted) {
+	var exhausted *APIKeyModelRequestExhaustion
+	if errors.As(err, &exhausted) {
 		return exhausted, nil
 	}
 	return nil, err
+}
+
+// The caller already owns the key row. Never open a second write transaction
+// inside admission. A non-nil holdUntil reserves a provisional place and
+// narrows its deadline to the first applicable reset. The empty attempt ID
+// preserves the legacy dispatch path without touching formal holds.
+func modelRequestQuotaTx(ctx context.Context, tx *sql.Tx, current APIKeyLimits, keyID int64, requestID, effectiveModel, alias string, now time.Time, attemptID string, holdUntil *time.Time) error {
+	rules, err := NormalizeAPIKeyModelRequestLimits(current.ModelRequestLimits)
+	if err != nil {
+		return err
+	}
+	sort.Slice(rules, func(i, j int) bool { return rules[i].ID < rules[j].ID })
+	type charge struct {
+		rule       APIKeyModelRequestLimit
+		start, end time.Time
+	}
+	charges := make([]charge, 0, len(rules))
+	for _, rule := range rules {
+		// A routed request must satisfy both names. Evaluate each rule once
+		// so a wildcard matching both never holds or charges two places.
+		if !MatchAPIKeyModelRequestLimit(rule.Model, effectiveModel) && (alias == "" || !MatchAPIKeyModelRequestLimit(rule.Model, alias)) {
+			continue
+		}
+		var exists int
+		err := tx.QueryRowContext(ctx, `SELECT 1 FROM api_key_model_request_ledger WHERE api_key_id=$1 AND rule_id=$2 AND request_id=$3`, keyID, rule.ID, requestID).Scan(&exists)
+		if err == nil {
+			// A legacy writer can commit a previously reserved logical turn
+			// during a mode transition. Retire every superseded hold.
+			if attemptID != "" && holdUntil == nil {
+				if _, err := tx.ExecContext(ctx, `DELETE FROM quota_weekly_hold WHERE api_key_id=$1 AND rule_id=$2 AND request_id=$3`, keyID, rule.ID, requestID); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		start, end, err := APIKeyModelRequestWindow(rule, now)
+		if err != nil {
+			return err
+		}
+		var used int64
+		err = tx.QueryRowContext(ctx, `SELECT used_requests FROM api_key_model_request_counters WHERE api_key_id=$1 AND rule_id=$2 AND window_start=$3`, keyID, rule.ID, start.Unix()).Scan(&used)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		// Attempts under the same logical key own just one provisional
+		// weekly place. Replays after the first successful transition found
+		// their committed ledger row above, even across a weekly reset.
+		if attemptID != "" {
+			var held int64
+			err = tx.QueryRowContext(ctx, `SELECT COUNT(DISTINCT request_id) FROM quota_weekly_hold
+				WHERE api_key_id=$1 AND rule_id=$2 AND window_start=$3 AND request_id<>$4`,
+				keyID, rule.ID, start.Unix(), requestID).Scan(&held)
+			if err != nil {
+				return err
+			}
+			if held > rule.MaxRequests-used {
+				return &APIKeyModelRequestExhaustion{modelRequestUsage(rule, rule.MaxRequests, start, end)}
+			}
+			used += held
+			if holdUntil == nil {
+				if err := tx.QueryRowContext(ctx, `SELECT 1 FROM quota_weekly_hold
+					WHERE api_key_id=$1 AND rule_id=$2 AND window_start=$3 AND request_id=$4 AND attempt_id=$5`,
+					keyID, rule.ID, start.Unix(), requestID, attemptID).Scan(&exists); err != nil {
+					return budgetLookup(err)
+				}
+			}
+		}
+		if used >= rule.MaxRequests {
+			return &APIKeyModelRequestExhaustion{modelRequestUsage(rule, used, start, end)}
+		}
+		charges = append(charges, charge{rule: rule, start: start, end: end})
+	}
+	for _, item := range charges {
+		if holdUntil != nil {
+			if item.end.Before(*holdUntil) {
+				*holdUntil = item.end
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO quota_weekly_hold
+				(api_key_id,rule_id,request_id,attempt_id,window_start) VALUES($1,$2,$3,$4,$5)`,
+				keyID, item.rule.ID, requestID, attemptID, item.start.Unix()); err != nil {
+				return err
+			}
+			continue
+		}
+		if attemptID != "" {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM quota_weekly_hold WHERE api_key_id=$1 AND rule_id=$2 AND request_id=$3`,
+				keyID, item.rule.ID, requestID); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO api_key_model_request_counters (api_key_id,rule_id,window_start,reset_at,used_requests) VALUES ($1,$2,$3,$4,1) ON CONFLICT (api_key_id,rule_id,window_start) DO UPDATE SET used_requests=api_key_model_request_counters.used_requests+1`, keyID, item.rule.ID, item.start.Unix(), item.end.Unix()); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO api_key_model_request_ledger (api_key_id,rule_id,request_id,window_start,created_at) VALUES ($1,$2,$3,$4,$5)`, keyID, item.rule.ID, requestID, item.start.Unix(), now.Unix()); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // GetAPIKeyModelRequestUsage reads authoritative counters in configuration order.

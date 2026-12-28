@@ -32,6 +32,7 @@ import ChannelLogo from '../components/ChannelLogo'
 import ModelLogo from '../components/ModelLogo'
 import Modal from '../components/Modal'
 import PageHeader from '../components/PageHeader'
+import ResourceDashboard from '../components/ResourceDashboard'
 import StateShell from '../components/StateShell'
 import PricingSyncPanel from '../components/model-pricing/PricingSyncPanel'
 import './model-pricing.css'
@@ -1103,6 +1104,7 @@ export default function ModelPricing() {
         titleAdornment={<span className="pricing-currency-badge"><CircleDollarSign size={13} aria-hidden="true" />USD</span>}
         onRefresh={() => void load()}
         actions={<>
+          <ResourceDashboard view="prices" />
           <Button variant="outline" size="sm" onClick={() => { setCatalogQuery(''); setCatalogOpen(true) }}><Layers className="size-3.5" />{t('settings.pricing.catalogTitle')}{newModels.size > 0 && <span className="pricing-new-count">{newModels.size}</span>}</Button>
           <Button variant="outline" size="sm" onClick={() => setSyncOpen(true)} aria-haspopup="dialog"><CloudDownload className="size-3.5" />{t('settings.pricing.syncTitle')}</Button>
         </>}

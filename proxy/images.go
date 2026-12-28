@@ -1686,6 +1686,19 @@ func imagePreferredAccountFilter(account *auth.Account) bool {
 func (h *Handler) nextImageAccount(c *gin.Context, apiKeyID int64, exclude map[int64]bool, model string, identity requestSessionIdentity) (*auth.Account, string) {
 	preferred := h.imageDispatchFilter(c, model, identity, imagePreferredAccountFilter)
 	fallback := h.imageDispatchFilter(c, model, identity, imageCapableAccountFilter)
+	if h.store.QuotaPaced() {
+		ctx := c.Request.Context()
+		releaseQuotaSelection(ctx)
+		opts := auth.SelectionOptions{Model: model, Policy: dispatchPolicyForModel(model), Quota: selectionQuota(ctx)}
+		if opts.Quota == nil {
+			return nil, ""
+		}
+		a, sticky, _ := h.store.NextForSessionWithDispatchGuardForProvider(opts, "", apiKeyID, exclude, preferred)
+		if a == nil && opts.Quota.Err() == nil {
+			a, sticky, _ = h.store.NextForSessionWithDispatchGuardForProvider(opts, "", apiKeyID, exclude, fallback)
+		}
+		return a, sticky
+	}
 	return h.nextImageAccountWithFilters(apiKeyID, exclude, preferred, fallback)
 }
 
@@ -1759,6 +1772,9 @@ func (h *Handler) forwardImagesRequest(c *gin.Context, inboundEndpoint, requestM
 	// The spool keeps only the retryable driver in memory. Capture the actual
 	// tool model before dropping the original body (including size-alias normalization).
 	sentImageModel := strings.Clone(gjson.GetBytes(responsesBody, "tools.0.model").String())
+	h.recordRoutedArrival(c, sessionIdentity, "images", requestModel, "", len(responsesBody))
+	defer finishHTTPDemand(c)
+	defer releaseQuotaSelection(c.Request.Context())
 	var replay *os.File
 	if pipeline := pipelineFromContext(c.Request.Context()); pipeline != nil {
 		var err error
@@ -1789,7 +1805,7 @@ func (h *Handler) forwardImagesRequest(c *gin.Context, inboundEndpoint, requestM
 			sameAccountRetryID = 0
 			preferredFilter := applyAffinityGroupRouting(c, sessionIdentity, h.withModelCooldownFilter(c.Request.Context(), requestModel, imageCapableAccountFilter))
 			preferredFilter = h.applyScopeBudgetFilter(c, preferredFilter)
-			account = h.store.TakePreferredAccountWithDispatch(preferredID, apiKeyID, nil, preferredFilter, dispatchPolicyForModel(requestModel))
+			account = takeQuotaPreferred(c.Request.Context(), h.store, preferredID, apiKeyID, nil, preferredFilter, dispatchPolicyForModel(requestModel))
 			if account != nil {
 				stickyProxyURL = account.GetProxyURL()
 			}
@@ -1925,14 +1941,28 @@ func (h *Handler) forwardImagesRequest(c *gin.Context, inboundEndpoint, requestM
 		}
 
 		if pipeline := pipelineFromContext(c.Request.Context()); pipeline != nil {
+			// The spool closes the network body before terminal usage is parsed.
+			// Hand completion to the existing replay reader, excluding its queue.
+			metered := quotaBodyForReader(resp.Body)
+			if metered != nil {
+				metered.spooling.Store(true)
+			}
 			file, err := pipeline.collectResponse(c.Request.Context(), resp.Body)
 			if err != nil {
+				if metered != nil {
+					metered.send.Interrupted()
+				}
 				h.store.Release(account)
 				c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": "image response spool failed; upstream result may be unknown: " + clientMessage(c, err.Error())}})
 				return
 			}
 			defer removePipelineFile(file)
 			resp.Body = &pipelineResponseReader{File: file, err: pipeline.responseReadError}
+			if metered != nil {
+				end := metered.send.observer.Now()
+				metered.send.spooledAt.Store(&end)
+				resp.Body = &quotaResponseBody{ReadCloser: resp.Body, send: metered.send}
+			}
 		}
 
 		if resp.StatusCode != http.StatusOK {
@@ -1952,7 +1982,7 @@ func (h *Handler) forwardImagesRequest(c *gin.Context, inboundEndpoint, requestM
 			if resp.StatusCode == http.StatusBadRequest {
 				// 400 拒绝的是驱动主模型而非生图模型:不能按 (账号, 生图模型) 冷却——那会把
 				// 唯一能生图的账号整体拉黑 30 分钟;换下一个候选驱动在同一账号上重试。
-				if nextMainModel, ok := nextImagesMainModelAfterUnsupported(responsesBody, errBody, rejectedMainModels); ok {
+				if nextMainModel, ok := nextImagesMainModelAfterUnsupported(responsesBody, errBody, rejectedMainModels); ok && !QuotaEnforced(c.Request.Context()) {
 					rejectedMainModel := gjson.GetBytes(responsesBody, "model").String()
 					log.Printf("账号 %d (plan=%s) 生图驱动模型 %s 被上游拒绝，改用 %s 重试（可通过 %s 覆盖默认驱动）", account.ID(), account.GetPlanType(), rejectedMainModel, nextMainModel, imagesMainModelEnv)
 					if rewritten, err := sjson.SetBytes(responsesBody, "model", nextMainModel); err == nil {
@@ -1988,7 +2018,7 @@ func (h *Handler) forwardImagesRequest(c *gin.Context, inboundEndpoint, requestM
 			markImageModelUnavailableFromHTTP(h.store, account, requestModel, resp.StatusCode, errBody)
 			decision := h.applyCooldownForModel(account, resp.StatusCode, errBody, resp, requestModel)
 			continuousSelected := continuousRetryHTTPSelected(continuousRetryPolicy, resp.StatusCode, errBody)
-			shouldRetry := retryAllowedByEndpointCap(attempt, maxImageAttempts, continuousSelected) && shouldRetryHTTPStatus(resp.StatusCode, errBody, &generalRetries, &rateLimitRetries, maxRetries, maxRateLimitRetries, continuousRetryPolicy)
+			shouldRetry := quotaHTTPRetryAllowed(c, resp.StatusCode) && retryAllowedByEndpointCap(attempt, maxImageAttempts, continuousSelected) && shouldRetryHTTPStatus(resp.StatusCode, errBody, &generalRetries, &rateLimitRetries, maxRetries, maxRateLimitRetries, continuousRetryPolicy)
 			h.logUsageForRequest(c, &database.UsageLogInput{
 				AccountID:              account.ID(),
 				Endpoint:               inboundEndpoint,
@@ -2073,7 +2103,7 @@ func (h *Handler) forwardImagesRequest(c *gin.Context, inboundEndpoint, requestM
 				accountID := account.ID()
 				resp.Body.Close()
 				h.store.Release(account)
-				willRetry := c.Request.Context().Err() == nil && shouldRetryImageStreamError(readErr, &generalRetries, maxRetries, attempt, maxImageAttempts, continuousRetryPolicy)
+				willRetry := !QuotaEnforced(c.Request.Context()) && c.Request.Context().Err() == nil && shouldRetryImageStreamError(readErr, &generalRetries, maxRetries, attempt, maxImageAttempts, continuousRetryPolicy)
 				preferSameAccount := willRetry && imageErrorPrefersSameAccountRetry(readErr) && !sameAccountEmptyRetried[accountID]
 				if preferSameAccount {
 					sameAccountEmptyRetried[accountID] = true
@@ -2139,7 +2169,7 @@ func (h *Handler) forwardImagesRequest(c *gin.Context, inboundEndpoint, requestM
 			// Connected/keepalive comments do not commit model output. A retry is
 			// still transparent until the first partial/completed image event.
 			downstreamWrote := streamAttempt.downstreamWrote(wroteImageOutput)
-			willRetry := !localReplayFailure && !downstreamWrote && !isImageStreamWriteError(readErr) && c.Request.Context().Err() == nil && shouldRetryImageStreamError(readErr, &generalRetries, maxRetries, attempt, maxImageAttempts, continuousRetryPolicy)
+			willRetry := !QuotaEnforced(c.Request.Context()) && !localReplayFailure && !downstreamWrote && !isImageStreamWriteError(readErr) && c.Request.Context().Err() == nil && shouldRetryImageStreamError(readErr, &generalRetries, maxRetries, attempt, maxImageAttempts, continuousRetryPolicy)
 			preferSameAccount := willRetry && imageErrorPrefersSameAccountRetry(readErr) && !sameAccountEmptyRetried[accountID]
 			if preferSameAccount {
 				sameAccountEmptyRetried[accountID] = true

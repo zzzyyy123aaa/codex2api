@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -216,7 +217,28 @@ func (p *pinnedAccountDispatch) next(c *gin.Context, store *auth.Store, filter a
 		return nil
 	}
 	p.acquisitions++
-	account, failure := store.AcquirePinnedAccount(p.accountID, requestAPIKeyID(c), filter)
+	ctx := c.Request.Context()
+	var account *auth.Account
+	var failure auth.PinnedAccountFailure
+	if store.QuotaPaced() || QuotaEnforced(ctx) {
+		d := quotaDemandFrom(ctx)
+		if d == nil || d.flow == nil || !store.QuotaPaced() {
+			p.failure = string(auth.PinnedAccountQuotaUnavailable)
+			return nil
+		}
+		d.flow.release()
+		ctx, cancel := context.WithDeadline(ctx, d.flow.deadline)
+		defer cancel()
+		q := selectionQuota(ctx)
+		for {
+			account, failure = store.AcquirePinnedAccountWithOptions(p.accountID, requestAPIKeyID(c), filter, auth.SelectionOptions{Model: d.arrival.Model, Quota: q, Policy: dispatchPolicyForModel(d.arrival.Model)})
+			if account != nil || failure != auth.PinnedAccountQuotaUnavailable || q.Wait(ctx) != nil {
+				break
+			}
+		}
+	} else {
+		account, failure = store.AcquirePinnedAccount(p.accountID, requestAPIKeyID(c), filter)
+	}
 	if account == nil {
 		p.failure = string(failure)
 		return nil
@@ -225,6 +247,7 @@ func (p *pinnedAccountDispatch) next(c *gin.Context, store *auth.Store, filter a
 	// not scheduling decisions, so they still apply to the pinned account.
 	if gate := scopeBudgetGateFromContext(c); gate != nil && !gate.filter(nil)(account) {
 		store.Release(account)
+		releaseQuotaSelection(ctx)
 		p.failure = pinnedFailureScopeBudget
 		p.message = gate.exhaustedMessage()
 		return nil
@@ -236,6 +259,8 @@ func (p *pinnedAccountDispatch) next(c *gin.Context, store *auth.Store, filter a
 func (p *pinnedAccountDispatch) failureResponse() (status int, code, message, retryAfter string) {
 	id := p.accountID
 	switch p.failure {
+	case string(auth.PinnedAccountQuotaUnavailable):
+		return http.StatusServiceUnavailable, "pinned_quota_unavailable", "Pinned inference admission unavailable", "1"
 	case string(auth.PinnedAccountNotFound):
 		return http.StatusNotFound, "pinned_account_not_found",
 			fmt.Sprintf("Account %d does not exist or is not available to this API key", id), ""

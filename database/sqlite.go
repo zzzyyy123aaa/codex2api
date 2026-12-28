@@ -998,6 +998,27 @@ func (db *DB) migrateSQLite(ctx context.Context) error {
 	`); err != nil {
 		return err
 	}
+	if err := db.migrateProviders(ctx); err != nil {
+		return err
+	}
+	if err := db.migratePersonalOAuth(ctx); err != nil {
+		return err
+	}
+	if err := db.migrateQuotaShadow(ctx); err != nil {
+		return err
+	}
+	if err := db.migrateQuotaBudget(ctx); err != nil {
+		return err
+	}
+	if err := db.migrateQuotaDemandBuckets(ctx); err != nil {
+		return err
+	}
+	if err := db.migrateQuotaPolicy(ctx); err != nil {
+		return err
+	}
+	if err := db.migrateQuotaPlans(ctx); err != nil {
+		return err
+	}
 	if err := db.installSchedulerOutboxTriggers(ctx); err != nil {
 		return fmt.Errorf("install scheduler outbox triggers: %w", err)
 	}

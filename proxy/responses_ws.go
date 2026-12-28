@@ -352,6 +352,12 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 	}
 	c.Set(promptGuardPolicyEventIDContextKey, policyEventID)
 	rawBody, model, apiErr := normalizeResponsesWebSocketClientPayload(rawPayload)
+	if apiErr == nil && (h.store.QuotaPaced() || QuotaEnforced(c.Request.Context())) && !quotaWSModelUnambiguous(rawBody) {
+		apiErr = api.NewAPIError(api.ErrCodeInvalidRequest, "response.create requires one canonical model field", api.ErrorTypeInvalidRequest)
+	}
+	if apiErr == nil && h.store.ProviderPreviewEnabled() && containsProviderModel(rawBody) {
+		apiErr = api.NewAPIError(api.ErrCodeInvalidRequest, "Provider preview does not support WebSocket", api.ErrorTypeInvalidRequest)
+	}
 	if apiErr != nil {
 		_ = writeResponsesWSErrorForContext(c, conn, apiErr)
 		return newResponsesWSCloseError(websocket.ClosePolicyViolation, apiErr.Message, apiErr)
@@ -428,7 +434,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 	affinityKey := sessionAffinityKey(sessionIdentity.affinityID, apiKeyID)
 	hasPreviousResponse := strings.TrimSpace(gjson.GetBytes(rawBody, "previous_response_id").String()) != ""
 	turnContinuation := codexWSTurnContinuationToken(rawBody) != ""
-	_, turnHasBinding := h.store.SessionAffinityAccountID(affinityKey)
+	turnAccountID, turnHasBinding := h.store.SessionAffinityAccountID(affinityKey)
 	respCacheOwner := responseCacheOwner(apiKeyID)
 	if gjson.GetBytes(rawBody, "store").Type == gjson.False {
 		respCacheOwner = nativeWSTurnCacheOwner(c, respCacheOwner, nativeWSTurnScope{body: rawBody, identity: sessionIdentity, databaseScope: h.db.RuntimeCacheScope()})
@@ -622,7 +628,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 	// 钉死只约束「别换号」，不该把 previous_response_not_found 原样甩给
 	// Codex CLI（它几乎每轮都带回 x-codex-turn-state，#541）。
 	canDegradeContinuation := func() bool {
-		return hasPreviousResponse && !continuationDegraded
+		return !QuotaEnforced(c.Request.Context()) && hasPreviousResponse && !continuationDegraded
 	}
 	var wsHTTPFallback websocketHTTPFallbackState
 	socketID := ""
@@ -644,6 +650,34 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 	// 否则 Store 侧会对 Codex relay 候选套用 Antigravity 加权打分并绕过 spread / HRW，
 	// 与 compact 入口（selectionOptionsForCandidatePool(..., true)）保持一致。
 	selectionOpts := selectionOptionsForCandidatePool(c, effectiveModel, dispatchPolicy, true)
+	route := demandRoute{protocol: "responses_ws"}
+	var demandOwner int64
+	if hasPreviousResponse || continuationPinned {
+		demandOwner = turnAccountID
+		if relayParent != nil {
+			demandOwner = relayParent.AccountID
+		} else if turnReplay != nil && turnReplay.previous != nil && turnReplay.previous.nativeProvenance != nil && turnReplay.previous.nativeProvenance.accountID > 0 {
+			demandOwner = turnReplay.previous.nativeProvenance.accountID
+		}
+		route.lock("strict", demandOwner)
+	}
+	h.recordRoutedArrival(c, sessionIdentity, "responses", effectiveModel, reasoningEffort, len(rawBody), route)
+	defer func() { finishDemand(c.Request.Context(), 0, returnErr) }()
+	defer releaseQuotaSelection(c.Request.Context())
+	enforced := QuotaEnforced(c.Request.Context())
+	if enforced && (hasPreviousResponse || continuationPinned) {
+		// Never strip a parent ID or migrate a bound turn to buy more credit.
+		// An unbound ID with no verified local lineage must fail closed.
+		id := demandOwner
+		if id <= 0 {
+			return writeResponsesWSErrorForContext(c, conn, api.NewAPIError(api.ErrCodeResponseContextUnavailable, "Original response account unavailable", api.ErrorTypeInvalidRequest))
+		}
+		continuationPinned = true
+		original := accountFilter
+		accountFilter = func(a *auth.Account) bool {
+			return a.ID() == id && (original == nil || original(a))
+		}
+	}
 	var affinityGuard auth.SessionAffinityGuard
 	var selectionErr error
 	for attempt := 0; ; attempt++ {
@@ -657,7 +691,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 		if !retainedHTTPFallback {
 			affinityGuard = auth.SessionAffinityGuard{}
 			quotaAffinityReleased := false
-			if preserveContinuationBinding() {
+			if !enforced && preserveContinuationBinding() {
 				if boundID, bound := h.store.SessionAffinityAccountID(affinityKey); bound {
 					if blocked := h.quotaBlockedContinuationAccountState(boundID); blocked.account != nil && !blocked.shouldHoldForTransientRecovery(retryExclusions.ForSelection()) {
 						failoverDomain, allowEncryptedCompaction := quotaFailoverCompactionDomain(blocked.account, compactionAffinity)
@@ -705,7 +739,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 				}
 			}
 			if attempt == 0 && compactionAffinity.Known && !continuationPinned {
-				account = h.store.TakePreferredAccountWithDispatch(compactionAffinity.PreferredAccountID, apiKeyID, retryExclusions.ForSelection(), accountFilter, dispatchPolicy)
+				account = takeQuotaPreferred(c.Request.Context(), h.store, compactionAffinity.PreferredAccountID, apiKeyID, retryExclusions.ForSelection(), accountFilter, dispatchPolicy)
 			}
 			if account != nil {
 				stickyProxyURL = account.GetProxyURL()
@@ -721,6 +755,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 				return errResponsesWSClientGone
 			}
 			if selectionAPIError := schedulerSelectionAPIError(selectionErr); selectionAPIError != nil {
+				demandSelectionError(c.Request.Context(), selectionErr)
 				apiErr = selectionAPIError
 			} else if lastRetryableUpstreamErr != nil {
 				apiErr = responsesWSClientUpstreamAPIError(lastRetryableUpstreamErr, hideUpstreamErrors)
@@ -935,6 +970,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 			}
 			if quotaErr := apiKeyModelRequestError(reqErr); quotaErr != nil {
 				ttftGuard.Stop()
+				upstreamCancel()
 				h.store.Release(account)
 				// A model-specific budget must not close the connection for other models.
 				return writeResponsesWSErrorForContext(c, conn, quotaErr.apiErr)
@@ -1033,7 +1069,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 				return errResponsesWSClientGone
 			}
 
-			if !invalidEncryptedContentRetried && isInvalidEncryptedContentError(resp.StatusCode, errBody) && !isPersistentResponsesRequest(upstreamBody) {
+			if !enforced && !invalidEncryptedContentRetried && isInvalidEncryptedContentError(resp.StatusCode, errBody) && !isPersistentResponsesRequest(upstreamBody) {
 				strippedRawBody, rawChanged := stripInvalidEncryptedContentFromResponsesBody(rawBody)
 				strippedCodexBody, codexChanged := stripInvalidEncryptedContentFromResponsesBody(codexBody)
 				if rawChanged || codexChanged {
@@ -1091,7 +1127,8 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 				AccountID: account.ID(), AttemptIndex: attempt + 1,
 			}))
 			decision := h.applyCooldownForModel(account, resp.StatusCode, errBody, resp, attemptEffectiveModel)
-			shouldRetry := retryEnabled && shouldRetryHTTPStatus(resp.StatusCode, errBody, &generalRetries, &rateLimitRetries, maxRetries, maxRateLimitRetries, continuousRetryPolicy)
+			replaySafe := !enforced || (!preserveContinuationBinding() && resp.StatusCode == http.StatusTooManyRequests && quotaWSCanRetry(c.Request.Context()))
+			shouldRetry := replaySafe && retryEnabled && shouldRetryHTTPStatus(resp.StatusCode, errBody, &generalRetries, &rateLimitRetries, maxRetries, maxRateLimitRetries, continuousRetryPolicy)
 			usageTiers := resolveUsageServiceTiers("", serviceTier)
 			h.logUsageForRequest(c, &database.UsageLogInput{
 				AccountID:              account.ID(),
@@ -1213,6 +1250,13 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 		}
 		return nil
 	}
+}
+
+// The HTTP upgrade is already committed for every WS turn. Check the
+// turn's deadline and settlement state without consulting the HTTP writer.
+func quotaWSCanRetry(ctx context.Context) bool {
+	d := quotaDemandFrom(ctx)
+	return d != nil && d.flow != nil && ctx.Err() == nil && !d.flow.sealed.Load() && time.Now().Before(d.flow.deadline)
 }
 
 func replayResponsesWSSuccess(replay *continuousRetryWSReplay, outputBuffer *wsPromptOutputBuffer, writeMessage func([]byte) error) (bool, error) {
@@ -1489,6 +1533,9 @@ func (h *Handler) streamResponsesWSUpstream(
 			finishContextCommit()
 			finishLineageCommit()
 			logResponse(streamOutcome{logStatusCode: http.StatusOK}, int(time.Since(start).Milliseconds()), "")
+			// The parent has committed. Later cancellation or failure belongs
+			// only to the separately admitted steering successor.
+			finishDemand(c.Request.Context(), http.StatusOK, nil)
 			if outputCollector.overflow || replayInput.Input() == "" {
 				replayInput = nil
 			} else {
@@ -1513,7 +1560,7 @@ func (h *Handler) streamResponsesWSUpstream(
 			data = restoreMissingResponseOutputsInEvent(data, outputCollector.Items())
 		}
 		parsed := gjson.ParseBytes(data)
-		ApplyCodexUsageEventFrame(h.store, account, eventType, parsed, time.Now())
+		applyQuotaUsageFrame(h.store, account, eventType, parsed, time.Now(), resp)
 		eventType, data, parsed = rewriteEmptyIncompleteTerminal(emptyIncomplete, eventType, data, parsed)
 		clientData := data
 		if options != nil && options.transformClientEvent != nil {
@@ -1619,7 +1666,7 @@ func (h *Handler) streamResponsesWSUpstream(
 				// 不把失败帧下发给客户端：丢弃尚未发送的前导缓冲并提前结束读取，
 				// 让外层循环透明换到健康账号重试，避免客户端反复 Reconnecting。
 				// 已经向客户端写过内容（wroteAnyBody / 已记录首 token）则照常透传。
-				if (retryEnabled || hideUpstreamErrors) && eventType == "response.failed" && !contentTokenSeen && !wroteAnyBody && continuousRetryStreamFailureSelected(classifyResponseFailedOutcome(terminalFailurePayload), terminalFailurePayload, eventType, continuousRetryPolicy) {
+				if (retryEnabled && !QuotaEnforced(c.Request.Context()) || hideUpstreamErrors) && eventType == "response.failed" && !contentTokenSeen && !wroteAnyBody && continuousRetryStreamFailureSelected(classifyResponseFailedOutcome(terminalFailurePayload), terminalFailurePayload, eventType, continuousRetryPolicy) {
 					pendingFirstTokenMessages = pendingFirstTokenMessages[:0]
 					pendingFirstTokenBytes = 0
 					return false
@@ -1743,26 +1790,31 @@ func (h *Handler) streamResponsesWSUpstream(
 		fallbackLog.LogHTTPAttemptCompletion("/v1/responses", account.ID(), fallbackAttempt, totalDuration, firstTokenMs, outcome.logStatusCode)
 	}
 	downstreamWroteBeforeCommit := wroteAnyBody && wsReplay == nil
-	transparentRetrySelected := retryEnabled && continuousRetryStreamFailureSelected(outcome, terminalFailurePayload, terminalFailureEventType, continuousRetryPolicy) && !downstreamWroteBeforeCommit && c.Request.Context().Err() == nil && writeErr == nil
+	// Reading a response stream means that the request has crossed the write
+	// boundary. Losing the stream does not establish that no work ran.
+	replayAllowed := !QuotaEnforced(c.Request.Context())
+	transparentRetrySelected := replayAllowed && retryEnabled && continuousRetryStreamFailureSelected(outcome, terminalFailurePayload, terminalFailureEventType, continuousRetryPolicy) && !downstreamWroteBeforeCommit && c.Request.Context().Err() == nil && writeErr == nil
 	if metadata, delegated := newAPIUpstreamCyberPolicyDecision(c); delegated && metadata.EventID != "" && !transparentRetrySelected {
 		_ = wsReplay.Close()
+		resp.Body.Close()
+		h.store.Release(account)
 		// WebSocket response headers were committed during the upgrade. Carry the
 		// signed CYB decision in a per-turn error frame so NewAPI can count it and
 		// decide whether this is the first warning or a ban-worthy recurrence.
 		if !claimContinuousRetrySuccessContext(c.Request.Context()) {
-			resp.Body.Close()
-			h.store.Release(account)
 			return errResponsesWSClientGone
 		}
 		_ = writeResponsesWSErrorForContext(c, conn, newAPIPolicyDecisionAPIError(metadata))
 		return nil
 	}
-	if reason := wsTurn.stream(c.Request.Context(), outcome, gotTerminal, terminalFailurePayload, readErr, writeErr, downstreamWroteBeforeCommit); reason != "" {
-		_ = wsReplay.Close()
-		resp.Body.Close()
-		return &responsesWSRetryableStreamError{outcome: outcome, transportFallback: reason}
+	if replayAllowed && wsTurn != nil {
+		if reason := wsTurn.stream(c.Request.Context(), outcome, gotTerminal, terminalFailurePayload, readErr, writeErr, downstreamWroteBeforeCommit); reason != "" {
+			_ = wsReplay.Close()
+			resp.Body.Close()
+			return &responsesWSRetryableStreamError{outcome: outcome, transportFallback: reason}
+		}
 	}
-	if shouldFallbackWebsocketMessageTooBigToHTTP(outcome, viaWebsocket, downstreamWroteBeforeCommit, c.Request.Context().Err(), writeErr) && !account.OpenAIResponsesUsesUpstreamWebsocket() {
+	if replayAllowed && shouldFallbackWebsocketMessageTooBigToHTTP(outcome, viaWebsocket, downstreamWroteBeforeCommit, c.Request.Context().Err(), writeErr) && !account.OpenAIResponsesUsesUpstreamWebsocket() {
 		_ = wsReplay.Close()
 		resp.Body.Close()
 		return &responsesWSRetryableStreamError{outcome: outcome, eventType: terminalFailureEventType}
@@ -1948,6 +2000,21 @@ func (h *Handler) streamResponsesWSUpstream(
 	return nil
 }
 
+// Validate the original model before any mapping or payload rule can mask
+// duplicate keys, including escaped spellings that decode to the same key.
+func quotaWSModelUnambiguous(raw []byte) bool {
+	found := false
+	gjson.ParseBytes(raw).ForEach(func(k, v gjson.Result) bool {
+		name := k.String()
+		if !strings.EqualFold(name, "model") {
+			return true
+		}
+		found = !found && name == "model" && v.Type == gjson.String
+		return found
+	})
+	return found
+}
+
 func normalizeResponsesWebSocketClientPayload(raw []byte) ([]byte, string, *api.APIError) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
@@ -2073,6 +2140,11 @@ func writeResponsesWSErrorForStream(conn *websocket.Conn, apiErr *api.APIError, 
 }
 
 func writeResponsesWSRecordedError(c *gin.Context, conn *websocket.Conn, apiErr *api.APIError, streamID string, timeout time.Duration) error {
+	if c != nil && c.Request != nil {
+		if d := quotaDemandFrom(c.Request.Context()); d != nil && d.capture != nil {
+			d.capture.rejected.Store(true)
+		}
+	}
 	if apiErr == nil {
 		apiErr = api.NewAPIError(api.ErrCodeServerError, "Internal server error", api.ErrorTypeServer)
 	}

@@ -8,11 +8,13 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/codex2api/auth"
+	"github.com/codex2api/database"
 	"github.com/codex2api/security"
 	"github.com/gorilla/websocket"
 	"github.com/tidwall/gjson"
@@ -123,7 +125,7 @@ func openAIResponsesWSHopHeader(name string) bool {
 	}
 }
 
-func executeOpenAIResponsesWebsocket(ctx context.Context, account *auth.Account, requestBody []byte, proxyURL string, downstream http.Header, baseURL, apiKey, identityMode string) (*http.Response, error) {
+func executeOpenAIResponsesWebsocket(ctx context.Context, account *auth.Account, requestBody []byte, proxyURL string, downstream http.Header, baseURL, apiKey, identityMode string, quota *QuotaWire) (*http.Response, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -146,6 +148,9 @@ func executeOpenAIResponsesWebsocket(ctx context.Context, account *auth.Account,
 		proxyURL = boundProxy
 	}
 	record := beginUpstreamTrace(ctx, account, proxyURL, true)
+	if QuotaEnforced(ctx) {
+		ctx = context.WithValue(ctx, socketQuotaAccountKey{}, account)
+	}
 	resp, err := openAIResponsesWebsocketPool.roundTrip(ctx, openAIResponsesWSSpec{
 		headerScope:  overrides.scope,
 		accountID:    account.ID(),
@@ -156,7 +161,7 @@ func executeOpenAIResponsesWebsocket(ctx context.Context, account *auth.Account,
 		proxyURL:     strings.TrimSpace(proxyURL),
 		wsURL:        wsURL,
 		headers:      headers,
-	}, body)
+	}, body, quota)
 	record(resp)
 	return resp, err
 }
@@ -167,6 +172,7 @@ func openAIResponsesWSKeyHash(apiKey string) string {
 }
 
 type openAIResponsesWSSpec struct {
+	quotaRef     database.QuotaRef // handshake metadata only, never a pool key
 	headerScope  string
 	identityMode string
 	accountBound bool
@@ -293,14 +299,35 @@ func newOpenAIResponsesWSPool() *openAIResponsesWSPool {
 	}
 }
 
-func (p *openAIResponsesWSPool) roundTrip(ctx context.Context, spec openAIResponsesWSSpec, body []byte) (*http.Response, error) {
+func (p *openAIResponsesWSPool) roundTrip(ctx context.Context, spec openAIResponsesWSSpec, body []byte, wires ...*QuotaWire) (*http.Response, error) {
+	var wire *QuotaWire
+	if len(wires) > 0 && wires[0] != nil {
+		wire = wires[0]
+		spec.quotaRef = wire.ref
+	}
 	prevID := strings.TrimSpace(gjson.GetBytes(body, "previous_response_id").String())
 	p.retireStale(spec)
-	conn, handshake, err := p.acquire(ctx, spec, prevID)
+	acquire, stop := QuotaSocketAcquireContext(ctx)
+	conn, handshake, err := p.acquire(acquire, spec, prevID)
+	if err != nil && QuotaEnforced(ctx) && acquire.Err() != nil {
+		err = QuotaAdmissionDenied("permit_expired")
+	}
+	stop()
 	if handshake != nil || err != nil || conn == nil {
 		return handshake, err
 	}
-	if err := writeOpenAIResponsesWS(ctx, conn.conn, body); err != nil {
+	send, err := p.writeObservedResponsesWS(ctx, conn, body, wire)
+	if err != nil {
+		if QuotaEnforced(ctx) || IsQuotaAdmissionError(err) {
+			// No new inference reached the socket on admission denial. Preserve
+			// a valid continuation, but never reuse a stale or uncertain lease.
+			if send != nil || wire == nil || conn.spec.quotaRef != wire.ref {
+				p.retire(conn)
+			} else {
+				p.release(conn)
+			}
+			return nil, err
+		}
 		reused := conn.reused
 		p.retire(conn)
 		if !reused {
@@ -310,16 +337,51 @@ func (p *openAIResponsesWSPool) roundTrip(ctx context.Context, spec openAIRespon
 		if handshake != nil || err != nil || conn == nil {
 			return handshake, err
 		}
-		if err := writeOpenAIResponsesWS(ctx, conn.conn, body); err != nil {
+		send, err = p.writeObservedResponsesWS(ctx, conn, body, wire)
+		if err != nil {
 			p.retire(conn)
 			return nil, fmt.Errorf("OpenAI Responses WebSocket 发送失败: %w", err)
 		}
 	}
 	RecordUpstreamUserAgent(ctx, conn.spec.headers.Get("User-Agent"))
-	return openAIResponsesWSStream(ctx, p, conn), nil
+	resp := openAIResponsesWSStream(ctx, p, conn, send)
+	send.response(resp, nil)
+	return resp, nil
 }
 
-func writeOpenAIResponsesWS(ctx context.Context, conn *websocket.Conn, body []byte) error {
+type socketQuotaAccountKey struct{}
+
+// QuotaSocketAcquireContext applies the turn's remaining admission time to
+// queueing and dialing only. A successful stream can outlive this deadline.
+func QuotaSocketAcquireContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	d := quotaDemandFrom(ctx)
+	if d == nil || d.flow == nil {
+		return ctx, func() {}
+	}
+	acquire, cancel := context.WithDeadline(ctx, d.flow.deadline)
+	// A detached drain context is valid for existing reads only.
+	if d.flow.cancelled() {
+		cancel()
+		return acquire, cancel
+	}
+	if d.flow.downstream == nil || d.flow.downstream.Done() == nil {
+		return acquire, cancel
+	}
+	stop := context.AfterFunc(d.flow.downstream, cancel)
+	return acquire, func() { stop(); cancel() }
+}
+
+// SocketQuotaSourceCurrent is the non-blocking local fence after a permit
+// has been issued. Never wait for a credential refresh under a WS write lock.
+func SocketQuotaSourceCurrent(account *auth.Account, ref database.QuotaRef) bool {
+	if account == nil || !account.Mu().TryRLock() {
+		return false
+	}
+	defer account.Mu().RUnlock()
+	return auth.QuotaAccountRefLocked(account) == ref
+}
+
+func writeOpenAIResponsesWS(ctx context.Context, conn *websocket.Conn, body []byte, gate func() error) error {
 	deadline := time.Now().Add(30 * time.Second)
 	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
 		deadline = ctxDeadline
@@ -327,34 +389,107 @@ func writeOpenAIResponsesWS(ctx context.Context, conn *websocket.Conn, body []by
 	if err := conn.SetWriteDeadline(deadline); err != nil {
 		return err
 	}
+	if gate != nil {
+		if err := gate(); err != nil {
+			return err
+		}
+	}
 	return conn.WriteMessage(websocket.TextMessage, body)
 }
 
-func openAIResponsesWSStream(ctx context.Context, pool *openAIResponsesWSPool, conn *openAIResponsesWSConn) *http.Response {
+func (p *openAIResponsesWSPool) writeObservedResponsesWS(ctx context.Context, leased *openAIResponsesWSConn, body []byte, wire *QuotaWire) (*QuotaSend, error) {
+	permit, err := wire.PrepareSocket(ctx, leased.spec.quotaRef, body)
+	if err != nil {
+		if QuotaEnforced(ctx) && !IsQuotaAdmissionError(err) {
+			return nil, QuotaAdmissionDenied("permit_expired")
+		}
+		return nil, err
+	}
+	defer permit.Abort()
+	// The busy lease excludes concurrent writers. Hold the pool mutex only
+	// for the lease comparison and local one-shot CAS, never for I/O.
+	p.mu.Lock()
+	socket := leased.conn
+	p.mu.Unlock()
+	if socket == nil {
+		return nil, QuotaAdmissionDenied("permit_expired")
+	}
+	var send *QuotaSend
+	consume := permit.SocketGate()
+	err = writeOpenAIResponsesWS(ctx, socket, body, func() error {
+		if permit.Enforced() {
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			account, _ := ctx.Value(socketQuotaAccountKey{}).(*auth.Account)
+			if leased.dead || !leased.busy || leased.conn != socket || !SocketQuotaSourceCurrent(account, leased.spec.quotaRef) {
+				return QuotaAdmissionDenied("socket_identity")
+			}
+		}
+		var gateErr error
+		send, gateErr = consume()
+		return gateErr
+	})
+	if err != nil {
+		if permit.Enforced() {
+			if send == nil {
+				if !IsQuotaAdmissionError(err) {
+					err = QuotaAdmissionDenied("permit_expired")
+				}
+				return nil, err
+			}
+			err = QuotaAdmissionDenied("write_unknown")
+		}
+		send.TransportFailure(err)
+	} else {
+		send.ConfirmWrite()
+	}
+	return send, err
+}
+
+// ResponsesWSStreamBody couples an HTTP reader to its specific upstream
+// lease. Closing the pipe alone cannot wake a silent WebSocket reader.
+func ResponsesWSStreamBody(reader *io.PipeReader, stop func()) io.ReadCloser {
+	return &responsesWSStreamBody{PipeReader: reader, stop: sync.OnceFunc(stop)}
+}
+
+type responsesWSStreamBody struct {
+	*io.PipeReader
+	stop func()
+}
+
+func (b *responsesWSStreamBody) Close() error {
+	err := b.PipeReader.Close()
+	b.stop()
+	return err
+}
+
+func openAIResponsesWSStream(ctx context.Context, pool *openAIResponsesWSPool, conn *openAIResponsesWSConn, send *QuotaSend) *http.Response {
 	pr, pw := io.Pipe()
+	control := &openAIResponsesWSInterrupt{}
+	socket := conn.conn
 	resp := &http.Response{
 		StatusCode:    http.StatusOK,
 		Header:        make(http.Header),
-		Body:          pr,
+		Body:          ResponsesWSStreamBody(pr, func() { control.closeIfUnfinished(socket) }),
 		ContentLength: -1,
 	}
 	resp.Header.Set("Content-Type", "text/event-stream")
 	resp.Header.Set("Cache-Control", "no-cache")
 	resp.Header.Set("Connection", "keep-alive")
-	control := &openAIResponsesWSInterrupt{}
-	socket := conn.conn
-	unregisterInterrupt := RegisterResponsesWSInterrupt(ctx, func(payload []byte) error {
-		return control.send(ctx, socket, payload)
+	unregisterInterrupt := RegisterResponsesWSInterruptWriter(send.WithSocketSource(ctx), func(payload []byte, gate func() error) error {
+		return control.send(ctx, socket, payload, gate)
 	})
 
 	go func() {
 		defer pw.Close()
+		defer send.Interrupted()
 		defer unregisterInterrupt()
 		defer control.stop()
 		stop := make(chan struct{})
 		go func() {
 			select {
 			case <-ctx.Done():
+				_ = pw.CloseWithError(ctx.Err())
 				control.closeIfUnfinished(socket)
 			case <-stop:
 			}
@@ -362,6 +497,7 @@ func openAIResponsesWSStream(ctx context.Context, pool *openAIResponsesWSPool, c
 		defer close(stop)
 
 		emit := func(frame []byte) bool {
+			send.ObserveEvent(frame)
 			if id := strings.TrimSpace(gjson.GetBytes(frame, "response.id").String()); id != "" {
 				pool.bind(conn, id)
 			}
@@ -464,11 +600,23 @@ func (p *openAIResponsesWSPool) acquire(ctx context.Context, spec openAIResponse
 			return conn, nil, nil
 		}
 		if p.liveCountLocked(spec.id())+p.dialing[spec.id()] >= openAIResponsesWSMaxConns {
+			key := spec.id()
 			ch := make(chan struct{}, 1)
-			p.idleWait[spec.id()] = append(p.idleWait[spec.id()], ch)
+			p.idleWait[key] = append(p.idleWait[key], ch)
 			p.mu.Unlock()
 			select {
 			case <-ctx.Done():
+				p.mu.Lock()
+				waiters := p.idleWait[key]
+				if i := slices.Index(waiters, ch); i >= 0 {
+					waiters = slices.Delete(waiters, i, i+1)
+					if len(waiters) == 0 {
+						delete(p.idleWait, key)
+					} else {
+						p.idleWait[key] = waiters
+					}
+				}
+				p.mu.Unlock()
 				return nil, nil, ctx.Err()
 			case <-ch:
 				continue

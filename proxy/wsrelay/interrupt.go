@@ -13,20 +13,24 @@ import (
 
 // interrupt 直接写当前已提交租约，不能复用 response.create 的租约提交入口。
 func (r *WsResponse) interrupt(payload []byte) error {
+	return r.interruptWithPermit(payload, nil)
+}
+
+func (r *WsResponse) interruptWithPermit(payload []byte, gate func() error) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed || r.streamCompleted || r.connBroken || r.conn == nil || r.pendingReq == nil || r.steer.Parent != "" || r.interruptResponseID != "" {
 		return proxy.ErrResponsesWSInterruptFinished
 	}
 	if gjson.GetBytes(payload, "type").String() == "response.steer" {
-		if err := r.conn.writeInterrupt(payload, r.pendingReq.RequestID); err != nil {
+		if err := r.conn.writeInterrupt(payload, r.pendingReq.RequestID, gate); err != nil {
 			return err
 		}
 		r.steer.Parent = gjson.GetBytes(payload, "previous_response_id").String()
 		return nil
 	}
 	r.interruptResponseID = gjson.GetBytes(payload, "response_id").String()
-	if err := r.conn.writeInterrupt(payload, r.pendingReq.RequestID); err != nil {
+	if err := r.conn.writeInterrupt(payload, r.pendingReq.RequestID, nil); err != nil {
 		r.interruptResponseID = ""
 		return err
 	}
@@ -49,12 +53,17 @@ func (r *WsResponse) expireInterrupt() {
 	}
 }
 
-func (wc *WsConnection) writeInterrupt(payload []byte, requestID string) error {
+func (wc *WsConnection) writeInterrupt(payload []byte, requestID string, gate func() error) error {
 	wc.writeMu.Lock()
 	defer wc.writeMu.Unlock()
 	if !wc.IsConnected() || wc.conn == nil {
 		return proxy.ErrResponsesWSInterruptFinished
 	}
+	if err := wc.conn.SetWriteDeadline(time.Now().Add(WriteTimeout)); err != nil {
+		wc.finishReadPumpForLease(err, requestID)
+		return err
+	}
+	defer wc.conn.SetWriteDeadline(time.Time{})
 	state := wc.ensureReadState()
 	state.mu.Lock()
 	if state.activeLease != requestID || state.leasePhase != readLeaseCommitted || state.readerStopped {
@@ -62,16 +71,17 @@ func (wc *WsConnection) writeInterrupt(payload []byte, requestID string) error {
 		return proxy.ErrResponsesWSInterruptFinished
 	}
 	if gjson.GetBytes(payload, "type").String() == "response.steer" {
+		if gate != nil {
+			if err := gate(); err != nil {
+				state.mu.Unlock()
+				return err
+			}
+		}
 		state.steer.Parent = gjson.GetBytes(payload, "previous_response_id").String()
 	} else {
 		state.interruptResponseID = gjson.GetBytes(payload, "response_id").String()
 	}
 	state.mu.Unlock()
-	if err := wc.conn.SetWriteDeadline(time.Now().Add(WriteTimeout)); err != nil {
-		wc.finishReadPumpForLease(err, requestID)
-		return err
-	}
-	defer wc.conn.SetWriteDeadline(time.Time{})
 	if err := wc.conn.WriteMessage(websocket.TextMessage, payload); err != nil {
 		wc.finishReadPumpForLease(err, requestID)
 		return err
@@ -100,6 +110,11 @@ func (r *WsResponse) handleInterruptMessage(payload []byte, callback func([]byte
 	}
 	if step == wssteer.Hold || step == wssteer.End {
 		r.mu.Unlock()
+		// A held terminal ends the parent attempt even though the lease
+		// continues for the successor. This branch bypasses handleMessage.
+		if step == wssteer.Hold && isInterruptCompletion(payload) {
+			r.quota.ObserveEvent(payload)
+		}
 		if step == wssteer.End {
 			r.bindCompletedResponse(parent)
 			r.markStreamCompleted()
@@ -118,7 +133,13 @@ func (r *WsResponse) handleInterruptMessage(payload []byte, callback func([]byte
 		r.interruptTerminalID = gjson.GetBytes(payload, "response.id").String()
 		r.interruptTerminalSeen = true
 		r.mu.Unlock()
-		if !duplicate && !callback(payload) {
+		if duplicate {
+			return true, nil
+		}
+		// The ACK may arrive after the terminal or never arrive. Preserve
+		// usage before a downstream cancellation can close the response.
+		r.quota.ObserveEvent(payload)
+		if !callback(payload) {
 			r.markConnBroken()
 			return true, io.EOF
 		}

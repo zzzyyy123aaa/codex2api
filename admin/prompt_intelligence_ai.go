@@ -327,6 +327,10 @@ func (h *Handler) AnalyzePromptIntelligenceCandidate(c *gin.Context) {
 	analysisInput := buildPromptIntelligenceAIEvidenceInput(candidate, learnableEvidence, evidenceBasis)
 	rawOutput, attribution, err := h.callPromptIntelligenceAI(c.Request.Context(), request, reviewCfg, analysisSystemPrompt, analysisInput)
 	if err != nil {
+		if errors.Is(err, errUnmeteredInference) {
+			writeError(c, http.StatusServiceUnavailable, errUnmeteredInference.Error())
+			return
+		}
 		status := http.StatusBadGateway
 		if errors.Is(err, errPromptIntelligenceRequiresChatModel) {
 			status = http.StatusConflict
@@ -737,6 +741,10 @@ func validatePromptIntelligenceAICoverageDecision(decision promptIntelligenceAID
 
 func (h *Handler) callPromptIntelligenceAI(ctx context.Context, request promptIntelligenceAIAnalysisRequest, reviewCfg promptfilter.ReviewConfig, systemPrompt, input string) (string, promptIntelligenceAICallAttribution, error) {
 	if request.Provider == promptIntelligenceAIProviderReview {
+		transport := adminReviewTransport{store: h.store, epoch: h.store.QuotaModeEpoch()}
+		if transport.epoch%2 != 0 {
+			return "", promptIntelligenceAICallAttribution{}, errUnmeteredInference
+		}
 		model := strings.TrimSpace(request.Model)
 		if model == "" {
 			model = reviewCfg.Model
@@ -747,7 +755,8 @@ func (h *Handler) callPromptIntelligenceAI(ctx context.Context, request promptIn
 		if promptIntelligenceModerationOnlyModel(model) {
 			return "", promptIntelligenceAICallAttribution{}, fmt.Errorf("%w：当前模型 %q 仅支持 Moderations，请切换到 DeepSeek 或其他 Chat 模型", errPromptIntelligenceRequiresChatModel, model)
 		}
-		output, err := callPromptIntelligenceReviewProvider(ctx, reviewCfg, model, systemPrompt, input)
+		output, err := callPromptIntelligenceReviewProviderWithPolicy(ctx, reviewCfg, model, systemPrompt, input,
+			promptIntelligenceAIAnalysisTimeout, promptIntelligenceAIAnalysisWorkers, transport)
 		return output, promptIntelligenceAICallAttribution{Provider: promptIntelligenceAIProviderReview, Model: model}, err
 	}
 	model := strings.TrimSpace(request.Model)
@@ -833,18 +842,6 @@ func countPromptIntelligenceAutoEligibleEvidence(evidence []*database.PromptRule
 	return len(seen)
 }
 
-func callPromptIntelligenceReviewProvider(ctx context.Context, cfg promptfilter.ReviewConfig, model, systemPrompt, input string) (string, error) {
-	return callPromptIntelligenceReviewProviderWithPolicy(
-		ctx,
-		cfg,
-		model,
-		systemPrompt,
-		input,
-		promptIntelligenceAIAnalysisTimeout,
-		promptIntelligenceAIAnalysisWorkers,
-	)
-}
-
 type promptIntelligenceAIReviewCallResult struct {
 	output string
 	err    error
@@ -856,6 +853,7 @@ func callPromptIntelligenceReviewProviderWithPolicy(
 	model, systemPrompt, input string,
 	timeout time.Duration,
 	maxConcurrent int,
+	transport adminReviewTransport,
 ) (string, error) {
 	cfg = promptfilter.NormalizeReviewConfig(cfg)
 	keys := cfg.APIKeyList()
@@ -888,7 +886,7 @@ func callPromptIntelligenceReviewProviderWithPolicy(
 		jobs <- key
 	}
 	close(jobs)
-	client := &http.Client{}
+	client := &http.Client{Transport: transport}
 	for range maxConcurrent {
 		go func() {
 			for {
@@ -922,6 +920,9 @@ func callPromptIntelligenceReviewProviderWithPolicy(
 			}
 			return "", fmt.Errorf("CY 学习模型分析超过 %s", timeout)
 		case result := <-results:
+			if errors.Is(result.err, errUnmeteredInference) {
+				return "", errUnmeteredInference
+			}
 			if result.err == nil {
 				cancel()
 				return result.output, nil

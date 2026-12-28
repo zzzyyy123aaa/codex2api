@@ -98,6 +98,9 @@ func TestResponsesWSSteerNativeRelay(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := auth.NewStore(db, nil, &database.SystemSettings{MaxConcurrency: 2})
+	var shadow quotaCapture
+	observer := shadow.observer(t, nil)
+	store.SetQuotaObserver(observer)
 	t.Cleanup(store.Stop)
 	store.AddAccount(&auth.Account{DBID: 1, UpstreamType: auth.UpstreamOpenAIResponses, BaseURL: upstream.URL, APIKey: "synthetic-upstream", PlanType: "api", Models: []string{"gpt-6.3-astra"}, ResponsesUpstreamTransport: auth.OpenAIResponsesTransportWebsocket})
 	h := NewHandler(store, db, &config.Config{}, nil)
@@ -190,6 +193,21 @@ func TestResponsesWSSteerNativeRelay(t *testing.T) {
 	close(finish)
 	expect("response.completed", "main")
 	stop()
+	observer.Close()
+	if len(shadow.arrivals) != 3 || len(shadow.starts) != 3 || len(shadow.ends) != 3 {
+		t.Fatalf("steering did not distinguish admission and wire attempts: %d/%d/%d", len(shadow.arrivals), len(shadow.starts), len(shadow.ends))
+	}
+	results := map[string]database.QuotaCompletion{}
+	for _, e := range shadow.ends {
+		results[e.ID] = e
+	}
+	seen := map[string]bool{}
+	for i, a := range shadow.starts {
+		if seen[a.LogicalID] || a.Ordinal != 1 || a.Transport != [...]string{"ws", "ws_steer", "ws_steer"}[i] || results[a.ID].Result != [...]string{"incomplete", "completed", "failed"}[i] || results[a.ID].InputTokens != [...]int64{10, 20, 0}[i] {
+			t.Fatalf("incorrect WS source or successor attribution: %d %+v %+v", i, a, results[a.ID])
+		}
+		seen[a.LogicalID] = true
+	}
 	if connections.Load() != 1 {
 		t.Fatalf("dial count=%d", connections.Load())
 	}

@@ -1,5 +1,7 @@
 package outputguard
 
+import "bytes"
+
 const (
 	WindowSizeBytes     = 8192
 	CheckpointStepBytes = 1024
@@ -125,6 +127,19 @@ func (d *RepetitionDetector) CheckTail() (hit bool, period int) {
 // 周期具有前缀遗传性：若前缀 [0..i] 的最小周期 (i+1)-pi[i] > 256，则整个窗口不可能 p <= 256，可立即早退。
 func (d *RepetitionDetector) checkCurrentWindow() (bool, int) {
 	if d.count < WindowSizeBytes {
+		return false, 0
+	}
+	// A period p <= 256 repeats the first four bytes at offset p in
+	// *every* contiguous 260-byte part of the logical window. Pick one
+	// side of the ring split so the probe never crosses the logical end.
+	// Only rule out impossible periods. KMP still verifies every candidate.
+	const prefix = 4
+	const span = MaxRepetitionPeriod + prefix
+	part := d.window[d.head:]
+	if len(part) < span {
+		part = d.window[:d.head]
+	}
+	if !bytes.Contains(part[1:span], part[:prefix]) {
 		return false, 0
 	}
 	// 展开当前最新的 8192 字节连续视图：利用 copy 替代逐字节取模展开

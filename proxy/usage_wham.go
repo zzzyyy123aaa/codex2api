@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/codex2api/auth"
+	"github.com/codex2api/internal/openaiidentity"
 	"github.com/google/uuid"
 )
 
@@ -46,6 +47,9 @@ var whamResetCreditsURLForTest = ""
 
 // WhamUsage 是 /backend-api/wham/usage 的响应结构。
 type WhamUsage struct {
+	// Local provenance only. A response must not supply or override this.
+	quotaProbe QuotaProbe
+
 	UserID    string `json:"user_id"`
 	AccountID string `json:"account_id"`
 	Email     string `json:"email"`
@@ -160,6 +164,9 @@ func parseWhamTime(raw string) time.Time {
 
 // WhamUsageWindow 是单个限流窗口（primary=5h，secondary=7d）。
 type WhamUsageWindow struct {
+	// Preserve omission for the shadow observer without changing the legacy
+	// decoder's zero-value behavior.
+	missingUsed        bool
 	UsedPercent        float64 `json:"used_percent"`
 	LimitWindowSeconds int64   `json:"limit_window_seconds"`
 	ResetAfterSeconds  int64   `json:"reset_after_seconds"`
@@ -182,6 +189,16 @@ func (w *WhamUsageWindow) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	w.UsedPercent = raw.UsedPercent.or(raw.UsedPercentAlt)
+	w.missingUsed = false
+	if w.UsedPercent == 0 {
+		var present struct {
+			Used json.RawMessage `json:"used_percent"`
+			Alt  json.RawMessage `json:"usedPercent"`
+		}
+		_ = json.Unmarshal(data, &present)
+		missing := func(v json.RawMessage) bool { return len(v) == 0 || string(v) == "null" || string(v) == `""` }
+		w.missingUsed = missing(present.Used) && missing(present.Alt)
+	}
 	w.LimitWindowSeconds = raw.LimitWindowSeconds.or(raw.LimitWindowSecondsAlt)
 	w.ResetAfterSeconds = raw.ResetAfterSeconds.or(raw.ResetAfterSecondsAlt)
 	w.ResetAt = raw.ResetAt.or(raw.ResetAtAlt)
@@ -370,7 +387,17 @@ func queryWhamUsageWithURL(ctx context.Context, account *auth.Account, proxyURL,
 	if account == nil {
 		return nil, nil, fmt.Errorf("account is nil")
 	}
-	accessToken := account.GetAccessToken()
+	// Freeze the same effective workspace as Account.EffectiveAccountID
+	// together with the bearer and its opaque shadow identity. Do not hold
+	// the account lock while resolving the proxy or waiting for a response.
+	account.Mu().RLock()
+	accessToken := strings.TrimSpace(account.AccessToken)
+	accountID := openaiidentity.WorkspaceOverrideFromHeaders(account.CustomHeaders)
+	if accountID == "" {
+		accountID = strings.TrimSpace(account.AccountID)
+	}
+	probe := QuotaProbe{ref: auth.QuotaAccountRefLocked(account)}
+	account.Mu().RUnlock()
 	if accessToken == "" {
 		return nil, nil, fmt.Errorf("account has no access token")
 	}
@@ -387,11 +414,12 @@ func queryWhamUsageWithURL(ctx context.Context, account *auth.Account, proxyURL,
 	}
 	// 用 EffectiveAccountID:自定义头覆盖了工作区 ID 时,额度必须查覆盖后的空间,
 	// 否则进度条/自动暂停/智能配速统计的是与实际流量不同的空间。
-	if accountID := account.EffectiveAccountID(); accountID != "" {
+	if accountID != "" {
 		req.Header.Set("chatgpt-account-id", accountID)
 	}
 	client := whamHTTPClient(req, account, resinClient, viaResin, proxyURL)
 
+	probe.started = time.Now()
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, nil, fmt.Errorf("wham request: %w", err)
@@ -411,6 +439,7 @@ func queryWhamUsageWithURL(ctx context.Context, account *auth.Account, proxyURL,
 	if err := json.Unmarshal(body, &usage); err != nil {
 		return nil, resp, fmt.Errorf("parse wham response: %w", err)
 	}
+	usage.quotaProbe = probe
 	return &usage, resp, nil
 }
 
@@ -621,9 +650,26 @@ func consumeResetCreditWithURL(ctx context.Context, account *auth.Account, proxy
 //   - 7d 窗口走 PersistUsageSnapshot
 //   - premium 5h 用尽时走 MarkPremium5hRateLimited
 func ApplyWhamUsage(store *auth.Store, account *auth.Account, usage *WhamUsage) CodexUsageSyncResult {
+	return ApplyWhamUsageFromProbe(store, account, usage, QuotaProbe{})
+}
+
+func ApplyWhamUsageFromProbe(store *auth.Store, account *auth.Account, usage *WhamUsage, probe QuotaProbe) CodexUsageSyncResult {
 	result := CodexUsageSyncResult{}
 	if account == nil || usage == nil {
 		return result
+	}
+	// Dispatch provenance wins over a caller's preflight snapshot. Reject
+	// stale feedback before it can change identity, plan, credit or health.
+	if usage.quotaProbe.ref.Source != "" {
+		probe = usage.quotaProbe
+	}
+	if staleQuotaFeedback(store, account, probe.ref) {
+		return result
+	}
+	if store.QuotaPaced() && probe.ref.Platform == "codex" {
+		if workspace := strings.TrimSpace(usage.AccountID); workspace != "" && workspace != account.CodexCredential().Stamp.Workspace {
+			return result
+		}
 	}
 	observedAt := time.Now()
 	result.UsageWindowLimitsIgnored = account.SkipsUsageWindowLimits()
@@ -768,6 +814,10 @@ func ApplyWhamUsage(store *auth.Store, account *auth.Account, usage *WhamUsage) 
 		}
 	} else if hasAuthoritativeWindow && usageApplied {
 		store.ClearAbsentUsageSnapshotSparkAt(account, observedAt)
+	}
+
+	if usageApplied || sparkFresh {
+		observeWhamWindows(store, account, probe, observedAt, w5h, w7d, sparkWindow)
 	}
 
 	return result

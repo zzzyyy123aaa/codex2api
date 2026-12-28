@@ -53,6 +53,9 @@ type modelProbeEvent struct {
 // stream=true 时以 SSE 逐模型推送进度，否则一次性返回 JSON。
 // POST /api/admin/accounts/:id/models/probe
 func (h *Handler) ProbeAccountModels(c *gin.Context) {
+	if h.rejectUnmeteredInference(c) {
+		return
+	}
 	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil {
 		writeError(c, http.StatusBadRequest, "无效的账号 ID")
@@ -203,6 +206,9 @@ func collectAvailableModels(results []modelProbeResult) []string {
 
 // probeAccountModel 对单个模型发起最小探测请求并分类结果。不回写任何账号状态。
 func (h *Handler) probeAccountModel(ctx context.Context, account *auth.Account, model string) (string, string) {
+	if h.adminInferenceBlocked() {
+		return modelProbeError, errUnmeteredInference.Error()
+	}
 	if account != nil && account.IsClaudeOAuth() {
 		return h.probeClaudeAccountModel(ctx, account, model)
 	}

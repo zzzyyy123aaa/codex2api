@@ -104,7 +104,7 @@ func (h *Handler) ProbeUsageSnapshot(ctx context.Context, account *auth.Account)
 	// Responses 权威模式例外：若一直只做 wham，已进入冷却的账号永远没有机会用
 	// Responses 200 自证恢复，整个池可能长期只剩本地 503。
 	limited := account.InLimitedState()
-	responsesFallback := h.store.UsageProbeResponsesFallbackEnabled()
+	responsesFallback := h.store.UsageProbeResponsesFallbackEnabled() && !h.adminInferenceBlocked()
 	lazyMode := h.store.GetLazyMode()
 	authoritativeRecovery := limited && account.IgnoresUsageLimitStatus() && responsesFallback
 	whamOnly := (limited && !authoritativeRecovery) || (lazyMode && !authoritativeRecovery) || !responsesFallback
@@ -201,6 +201,9 @@ func (h *Handler) probeUsageViaClaudeMessages(ctx context.Context, account *auth
 	}
 	var oauthWindows []auth.ClaudeUsageWindow
 	defer func() {
+		if errors.Is(probeErr, errUnmeteredInference) {
+			return // A skipped probe cannot advance or replace the last observation.
+		}
 		// Count failed/metadata-free attempts for freshness as well. This is a
 		// bounded backoff marker, not a quota observation; it prevents a failed
 		// provider probe from being retried on every scheduler sweep.
@@ -220,9 +223,12 @@ func (h *Handler) probeUsageViaClaudeMessages(ctx context.Context, account *auth
 			oauthWindows = windows
 			h.applyClaudeOAuthUsage(account, windows)
 			return nil
-		} else if err != nil {
+		} else if err != nil && !h.adminInferenceBlocked() {
 			log.Printf("[账号 %d] Claude OAuth usage 端点不可用，回退 Messages 探针: %v", account.DBID, err)
 		}
+	}
+	if h.adminInferenceBlocked() {
+		return errUnmeteredInference
 	}
 	model, modelErr := selectClaudeUsageProbeModel(account)
 	if modelErr != nil {
@@ -549,6 +555,9 @@ func (h *Handler) probeUsageViaGrokBilling(ctx context.Context, account *auth.Ac
 // probeUsageViaResponses 原有探针：发送最小 /responses 请求，
 // 通过响应头同步 Codex 用量状态。会真实消耗少量 token。
 func (h *Handler) probeUsageViaResponses(ctx context.Context, account *auth.Account) error {
+	if h.adminInferenceBlocked() {
+		return errUnmeteredInference
+	}
 	probeStartedAt := time.Now()
 	payload := buildConnectionTestPayload(h.store, h.store.GetTestModel())
 	executeRequest := usageProbeRequestFunc(proxy.ExecuteRequest)
@@ -669,7 +678,7 @@ func (h *Handler) ForceUsageProbe(c *gin.Context) {
 		"triggered":   true,
 		"concurrency": h.store.GetUsageProbeConcurrency(),
 	}
-	if h.store.GetLazyMode() || !h.store.UsageProbeResponsesFallbackEnabled() {
+	if h.adminInferenceBlocked() || h.store.GetLazyMode() || !h.store.UsageProbeResponsesFallbackEnabled() {
 		payload["mode"] = "wham_only"
 	}
 	c.JSON(http.StatusOK, payload)

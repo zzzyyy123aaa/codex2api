@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/codex2api/auth"
+	"github.com/codex2api/database"
 	"github.com/codex2api/security"
 	"github.com/gorilla/websocket"
 )
@@ -30,6 +31,7 @@ const (
 
 // WsConnection WebSocket 连接包装
 type WsConnection struct {
+	quotaRef database.QuotaRef
 	// WebSocket 连接
 	conn *websocket.Conn
 
@@ -228,20 +230,24 @@ func (wc *WsConnection) SetState(state ConnectionState) {
 
 // WriteMessage 安全写入消息
 func (wc *WsConnection) WriteMessage(messageType int, data []byte) error {
+	return wc.writeMessage(messageType, data, "", nil)
+}
+
+func (wc *WsConnection) writeMessage(messageType int, data []byte, requestID string, gate func() error) error {
 	wc.writeMu.Lock()
 	defer wc.writeMu.Unlock()
 
 	if !wc.IsConnected() || wc.conn == nil {
 		return fmt.Errorf("websocket connection is not connected")
 	}
-	leaseID, tracksLease, err := wc.beginReadLeaseWrite(messageType)
+	if err := wc.conn.SetWriteDeadline(time.Now().Add(WriteTimeout)); err != nil {
+		return err
+	}
+	defer wc.conn.SetWriteDeadline(time.Time{})
+	leaseID, tracksLease, err := wc.beginGatedReadLeaseWrite(messageType, requestID, gate)
 	if err != nil {
 		return err
 	}
-
-	wc.conn.SetWriteDeadline(time.Now().Add(WriteTimeout))
-	defer wc.conn.SetWriteDeadline(time.Time{})
-
 	writeErr := wc.conn.WriteMessage(messageType, data)
 	if writeErr == nil && (messageType == websocket.TextMessage || messageType == websocket.BinaryMessage) {
 		wc.Touch()

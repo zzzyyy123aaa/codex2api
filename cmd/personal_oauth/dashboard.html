@@ -1,0 +1,669 @@
+<!doctype html>
+<html lang="zh">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <meta http-equiv="x-dns-prefetch-control" content="off" />
+    <title>Codex2API · ChatGPT</title>
+    <style nonce="__NONCE__">
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: #f3f5f8;
+        color: #162739;
+        font:
+          15px/1.55 system-ui,
+          sans-serif;
+        overflow-wrap: anywhere;
+      }
+      main {
+        margin: auto;
+        max-width: 950px;
+        padding: 24px;
+      }
+      header,
+      .row {
+        display: flex;
+        gap: 12px;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+      }
+      header {
+        margin-bottom: 20px;
+      }
+      header strong {
+        font-size: 18px;
+      }
+      h1,
+      h2,
+      p {
+        margin: 0;
+      }
+      h1 {
+        font-size: 24px;
+        letter-spacing: -0.4px;
+      }
+      h2 {
+        font-size: 17px;
+      }
+      section,
+      article {
+        background: white;
+        border: 1px solid #dbe2e8;
+        border-radius: 14px;
+        padding: 20px;
+        display: grid;
+        grid-template-columns: minmax(0, 1fr);
+        gap: 12px;
+      }
+      #app,
+      .list {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr);
+        gap: 16px;
+      }
+      small,
+      .muted {
+        font-size: 13px;
+        color: #526476;
+      }
+      .accent {
+        background: #e8f7f4;
+        border-color: #b3ded4;
+      }
+      .alert {
+        color: #8c300f;
+        background: #fff4e7;
+        border-radius: 8px;
+        padding: 10px 14px;
+      }
+      code {
+        font-family: ui-monospace, monospace;
+        font-size: 13px;
+        user-select: all;
+      }
+      .pair {
+        max-width: 540px;
+        text-align: center;
+        justify-self: center;
+        padding: 34px;
+        margin-top: 8vh;
+      }
+      .pair code {
+        font-size: clamp(26px, 7vw, 42px);
+        letter-spacing: 0.14em;
+        font-weight: bold;
+        color: #066354;
+      }
+      button,
+      input,
+      select {
+        border: 1px solid #c6d2dd;
+        background: #fff;
+        color: inherit;
+        border-radius: 8px;
+        padding: 10px 13px;
+        font: inherit;
+        font-size: 14px;
+        min-width: 0;
+        max-width: 100%;
+      }
+      button,
+      select {
+        cursor: pointer;
+      }
+      button {
+        font-weight: 550;
+      }
+      button:hover {
+        background: #edf2f6;
+      }
+      .primary {
+        color: #fff;
+        background: #046759;
+        border-color: #046759;
+      }
+      .primary:hover {
+        background: #064c43;
+      }
+      button:disabled,
+      input:disabled {
+        opacity: 0.55;
+        cursor: default;
+      }
+      .danger {
+        color: #a62c25;
+      }
+      .group {
+        display: flex;
+        gap: 8px;
+        flex-wrap: wrap;
+        align-items: center;
+      }
+      .group input {
+        flex: 1 1 215px;
+      }
+      .label {
+        font-size: 13px;
+        font-weight: 600;
+      }
+      :focus-visible {
+        outline: 3px solid #338fce;
+        outline-offset: 2px;
+      }
+      @media (max-width: 540px) {
+        main {
+          padding: 16px;
+        }
+        section,
+        article,
+        .pair {
+          padding: 16px;
+        }
+        .group button {
+          flex-grow: 1;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <strong>Codex2API · ChatGPT</strong>
+        <select id="language" aria-label="Language">
+          <option value="zh">简体中文</option>
+          <option value="zh-TW">繁體中文</option>
+          <option value="en">English</option>
+          <option value="ja">日本語</option>
+        </select>
+      </header>
+      <div id="app"></div>
+    </main>
+    <script nonce="__NONCE__">
+      'use strict'
+      ;(() => {
+        document.currentScript.remove()
+        let token = '__SESSION__',
+          code = '__CODE__'
+
+        const terms = {
+          title: ['个人自托管', '個人自託管', 'Personal hosting', '個人ホスト'],
+          pair: ['在终端确认配对', '在終端確認配對', 'Pair in your terminal', '端末でペアリング'],
+          pairHint: [
+            '请在 60 秒内将以下 8 位码输入刚刚启动窗口的本机终端。不要转发或分享。',
+            '請在 60 秒內將以下 8 位碼輸入剛啟動視窗的本機終端。請勿分享。',
+            'Enter this eight-digit code within 60 seconds in the local terminal that opened this window. Keep it private.',
+            '60 秒以内に、この画面を開いた端末に次の 8 桁のコードを入力してください。共有しないでください。',
+          ],
+          pairWait: [
+            '等待终端确认…',
+            '等待終端確認…',
+            'Waiting for confirmation…',
+            '端末の確認を待っています…',
+          ],
+          current: ['当前账号', '目前帳號', 'Selected account', '選択中のアカウント'],
+          host: ['本机标识', '本機識別碼', 'Local host', 'ホスト ID'],
+          permissions: ['已授予权限', '已授予權限', 'Granted scopes', '付与された権限'],
+          valid: ['有效期至', '有效期限', 'Expires', '有効期限'],
+          none: ['未选择', '未選擇', 'None selected', '未選択'],
+          billing: [
+            '请求会消耗所选账号的 ChatGPT 订阅额度。切换前请确认账号和工作区。',
+            '請求會消耗所選帳號的 ChatGPT 訂閱額度。切換前請確認帳號與工作區。',
+            'Requests use the selected ChatGPT subscription. Verify the account and workspace before switching.',
+            'リクエストは選択中の ChatGPT 契約の利用枠を消費します。切り替える前にアカウントとワークスペースを確認してください。',
+          ],
+          usage: ['管理用量与授权', '管理用量與授權', 'Manage usage and access', '利用状況と権限を管理'],
+          add: [
+            '新增账号或工作区',
+            '新增帳號或工作區',
+            'Add account or workspace',
+            'アカウントまたはワークスペースを追加',
+          ],
+          label: [
+            '自定义标签，不含敏感信息',
+            '自訂標籤，不含敏感資訊',
+            'Non-sensitive account label',
+            '機密情報を含まないラベル',
+          ],
+          labelError: [
+            '仅填写简短标签。不要粘贴密钥、网址或回调内容。',
+            '僅填寫簡短標籤。請勿貼上金鑰、網址或回呼內容。',
+            'Use a short label. Do not paste keys, URLs or callback data.',
+            '短いラベルを入力してください。キーや URL、コールバック情報は禁止です。',
+          ],
+          accounts: ['已保存的账号', '已儲存的帳號', 'Saved accounts', '保存済みアカウント'],
+          list: ['刷新列表', '更新清單', 'Refresh list', '一覧を更新'],
+          select: ['切换账号', '切換帳號', 'Switch account', '切り替え'],
+          disable: ['停用', '停用', 'Disable', '無効化'],
+          signout: [
+            '退出并请求撤销',
+            '登出並請求撤銷',
+            'Sign out and request revocation',
+            'ログアウトして取り消しを要求',
+          ],
+          reauth: ['重新授权', '重新授權', 'Reauthorize', '再認証'],
+          login: [
+            'Continue with ChatGPT',
+            'Continue with ChatGPT',
+            'Continue with ChatGPT',
+            'Continue with ChatGPT',
+          ],
+          confirm: ['确认操作', '確認操作', 'Confirm action', '操作を確認'],
+          processing: ['处理中，请稍候…', '處理中，請稍候…', 'Working…', '処理中…'],
+          browser: [
+            '请在单独打开的官方页面完成授权。',
+            '請在另開的官方頁面完成授權。',
+            'Complete authorization in the newly opened ChatGPT window.',
+            '別の ChatGPT 画面で認証を完了してください。',
+          ],
+          done: ['操作完成', '操作完成', 'Completed', '完了しました'],
+          failed: [
+            '操作失败或版本已变化。已重新读取列表，请核实后再操作。',
+            '操作失敗或版本已變更。已重新讀取清單，請確認後再操作。',
+            'Action failed or version changed. The account list was reloaded. Verify it before continuing.',
+            '処理失敗またはバージョンが変わったため一覧を再取得しました。再度確認してください。',
+          ],
+          transfer: ['移交 ID', '移交 ID', 'Transfer ID', '移行 ID'],
+          transferHint: [
+            '结果未知时仅查询移交状态，不要重复授权。',
+            '結果未知時僅查詢移交狀態，請勿重複授權。',
+            'If the result is unknown, check the transfer status before authorizing again.',
+            '結果が不明な場合は再認証せず、移行状況を確認してください。',
+          ],
+          status: ['查询移交状态', '查詢移交狀態', 'Check transfer', '移行状況を確認'],
+          transferError: [
+            '请填写有效的移交 ID。',
+            '請填寫有效的移交 ID。',
+            'Enter a valid transfer ID.',
+            '正しい移行 ID を入力してください。',
+          ],
+          committed: ['移交完成', '移交完成', 'Transfer completed', '移行完了'],
+          pending: ['尚未移交', '尚未移交', 'Transfer pending', '移行待ち'],
+          expired: ['移交已过期', '移交已過期', 'Transfer expired', '移行期限切れ'],
+          cancelled: ['移交已取消', '移交已取消', 'Transfer cancelled', '移行をキャンセルしました'],
+          revoked: ['已确认撤销', '已確認撤銷', 'Revocation confirmed', '取り消し確認済み'],
+          unconfirmed: [
+            '远端撤销未确认，请到 ChatGPT 设置核实。',
+            '遠端撤銷未確認，請到 ChatGPT 設定確認。',
+            'Remote revocation unconfirmed. Verify access in ChatGPT settings.',
+            '取り消しを確認できません。ChatGPT 設定で確認してください。',
+          ],
+          unknown: [
+            '结果未知，请核实',
+            '結果未知，請確認',
+            'Unknown result. Verify before continuing.',
+            '結果不明。確認してください。',
+          ],
+          active: ['已授权', '已授權', 'Authorized', '認証済み'],
+          disabled: ['已停用', '已停用', 'Disabled', '無効'],
+          signing_out: ['正在退出', '正在登出', 'Signing out', 'ログアウト中'],
+          signed_out: ['已退出', '已登出', 'Signed out', 'ログアウト済み'],
+          invalid_client: ['客户端注册失效', '用戶端註冊失效', 'Client registration invalid', 'クライアント登録無効'],
+          invalid_grant: ['授权凭据失效', '授權憑證失效', 'Authorization expired', '認証情報無効'],
+          refreshing: ['正在换发', '正在換發', 'Refreshing', '更新中'],
+          restricted: ['缺少有效授权', '缺少有效授權', 'Missing authorization', '権限不足'],
+          missing: [
+            '未授权使用订阅',
+            '未授權使用訂閱',
+            'Subscription access not granted',
+            '契約利用の権限がありません',
+          ],
+          renewal: ['需要重新授权', '需要重新授權', 'Reauthorization required', '再認証が必要です'],
+          budget: [
+            '额度未知时，请先在 ChatGPT 中核实。',
+            '額度未知時，請先在 ChatGPT 中確認。',
+            'If budget is unknown, verify it in ChatGPT.',
+            '利用枠が不明な場合は ChatGPT で確認してください。',
+          ],
+          timeout: [
+            '窗口已到期。请关闭窗口并重新启动。',
+            '視窗已到期。請關閉視窗並重新啟動。',
+            'Session expired. Close this window and restart.',
+            '期限切れです。この画面を閉じて再起動してください。',
+          ],
+          disconnect: [
+            '连接已中断。请关闭窗口并重新启动，核实结果后再继续。',
+            '連線已中斷。請關閉視窗並重新啟動，確認結果後再繼續。',
+            'Connection lost. Close this window and restart. Verify the previous result before continuing.',
+            '接続が切れました。画面を閉じて再起動し、結果を確認してください。',
+          ],
+          ttl: [
+            '仅限本人使用。窗口在 15 分钟后清空。',
+            '僅限本人使用。視窗會在 15 分鐘後清空。',
+            'Owner only. This window clears after 15 minutes.',
+            '所有者専用です。15 分後に画面が消去されます。',
+          ],
+        }
+
+        const app = document.getElementById('app'),
+          language = document.getElementById('language')
+        const locales = ['zh', 'zh-TW', 'en', 'ja']
+        const locale = navigator.language
+        language.value = /^zh-(tw|hk|hant)/i.test(locale)
+          ? 'zh-TW'
+          : /^zh/i.test(locale)
+            ? 'zh'
+            : /^ja/i.test(locale)
+              ? 'ja'
+              : 'en'
+        const t = (k) =>
+          Object.hasOwn(terms, k)
+            ? terms[k][locales.indexOf(language.value)]
+            : terms.unknown[locales.indexOf(language.value)]
+        const validID = (v) =>
+          typeof v === 'string' &&
+          /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(v)
+        const controller = new AbortController()
+        const started = Date.now()
+        let step = 1,
+          paired = false,
+          busy = false,
+          ended = '',
+          host = '',
+          accounts = [],
+          message = '',
+          transfer = '',
+          unresolved = '',
+          poll
+        const expire = setTimeout(() => end('timeout'), 15 * 60 * 1000)
+        const pairDeadline = setTimeout(() => {
+          if (!paired) end('timeout')
+        }, 60000)
+        function end(reason) {
+          if (ended) return
+          ended = reason
+          clearTimeout(expire)
+          clearTimeout(pairDeadline)
+          clearTimeout(poll)
+          controller.abort()
+          token = code = host = message = transfer = unresolved = ''
+          accounts = []
+          render()
+        }
+        function expired() {
+          if (Date.now() - started >= 15 * 60 * 1000) end('timeout')
+          return !!ended
+        }
+        window.addEventListener('pagehide', () => end('timeout'))
+        window.addEventListener('focus', expired)
+        document.addEventListener('visibilitychange', expired)
+        language.onchange = render
+
+        function element(parent, tag, value = '', cls = '') {
+          const node = document.createElement(tag)
+          node.textContent = value
+          node.className = cls
+          parent.append(node)
+          return node
+        }
+        function button(parent, key, click, cls = '', unavailable = false) {
+          const b = element(parent, 'button', t(key), cls)
+          b.type = 'button'
+          b.disabled = busy || unavailable
+          b.onclick = click
+          return b
+        }
+        function entry(parent, key, maxLength, value = '') {
+          const input = element(parent, 'input')
+          input.type = 'text'
+          input.autocomplete = 'off'
+          input.spellcheck = false
+          input.maxLength = maxLength
+          input.placeholder = t(key)
+          input.value = value
+          input.setAttribute('aria-label', t(key))
+          input.disabled = busy
+          return input
+        }
+        function requestChange(action, a) {
+          if (busy || expired()) return
+          if (
+            !window.confirm([t('confirm') + ' · ' + t(action), a.Label, a.ID, host, t('billing')].join('\n'))
+          )
+            return
+          const body = { action, id: a.ID, version: a.Version }
+          if (action === 'select') body.selection = a.SelectionVersion
+          run(body)
+        }
+        function info(parent, a) {
+          const scopes = (a.Scopes || []).filter(
+            (v) => v === 'chatgpt.tokens.use.direct' || v === 'resource.invoke',
+          )
+          const expiry = Date.parse(a.ExpiresAt)
+          element(parent, 'small', t('permissions') + ' · ' + (scopes.join(' · ') || '—'))
+          element(
+            parent,
+            'small',
+            t('valid') + ' · ' + (expiry > 0 ? new Date(expiry).toLocaleString(language.value) : '—'),
+          )
+        }
+        function item(parent, a) {
+          const part = element(parent, 'article')
+          const row = element(part, 'div', '', 'row')
+          element(row, 'h2', a.Label)
+          const status = a.Refreshing ? 'refreshing' : a.State
+          element(row, 'span', (a.Selected ? t('current') + ' · ' : '') + t(status), 'label')
+          element(part, 'code', a.ID + ' · v' + a.Version)
+          info(part, a)
+          if (a.Reason) {
+            const reason =
+              a.Reason === '已登录，未授权使用订阅'
+                ? 'missing'
+                : a.State === 'unknown'
+                  ? 'unknown'
+                  : a.Reason === '缺少调用权限'
+                    ? 'restricted'
+                    : 'renewal'
+            element(part, 'p', t(reason), 'alert')
+          }
+          const group = element(part, 'div', '', 'group')
+          const unavailable = a.State === 'signing_out'
+          button(
+            group,
+            'select',
+            () => requestChange('select', a),
+            'primary',
+            a.Selected || a.Refreshing || a.State !== 'active',
+          )
+          button(group, 'reauth', () => requestChange('reauth', a), '', !!unresolved || a.Refreshing || unavailable)
+          button(
+            group,
+            'disable',
+            () => requestChange('disable', a),
+            '',
+            unavailable || a.State === 'signed_out',
+          )
+          button(group, 'signout', () => requestChange('signout', a), 'danger', a.State === 'signed_out')
+        }
+        function render() {
+          document.documentElement.lang = language.value
+          app.replaceChildren()
+          if (ended) {
+            element(app, 'p', t(ended), 'alert').setAttribute('role', 'alert')
+            return
+          }
+          if (!paired) {
+            const s = element(app, 'section', '', 'pair')
+            element(s, 'h1', t('pair'))
+            element(s, 'p', t('pairHint'))
+            element(s, 'code', code)
+            element(s, 'small', t('pairWait'))
+            return
+          }
+          const overview = element(app, 'section', '', 'accent')
+          const row = element(overview, 'div', '', 'row')
+          element(row, 'h1', t('title'))
+          // A user gesture is the only way to open an external page.
+          button(row, 'usage', () =>
+            window.open('https://chatgpt.com/#settings', '_blank', 'noopener,noreferrer'),
+          ).disabled = false
+          const selected = accounts.find((a) => a.Selected)
+          element(overview, 'h2', t('current') + ' · ' + (selected?.Label || t('none')))
+          element(overview, 'code', t('host') + ' · ' + host)
+          if (selected) info(overview, selected)
+          element(overview, 'p', t('billing'))
+          element(overview, 'small', t('budget'))
+          if (message) {
+            const warning = [
+              'failed',
+              'unknown',
+              'unconfirmed',
+              'labelError',
+              'transferError',
+              'pending',
+            ].includes(message)
+            element(app, 'p', t(message), warning ? 'alert' : 'label').setAttribute(
+              'role',
+              warning ? 'alert' : 'status',
+            )
+          }
+          const add = element(app, 'section')
+          element(add, 'h2', t('add'))
+          const create = element(add, 'div', '', 'group')
+          if (unresolved) element(add, 'p', t('transferHint'), 'alert')
+          const label = entry(create, 'label', 128)
+          label.disabled = busy || !!unresolved
+          button(
+            create,
+            'login',
+            () => {
+              const value = label.value.trim()
+              if (
+                !value ||
+                new TextEncoder().encode(value).length > 128 ||
+                /[\p{C}]|sk-|bearer|:\/\/|[?&#=]|^eyJ/iu.test(value)
+              ) {
+                message = 'labelError'
+                render()
+                return
+              }
+              if (window.confirm([t('login'), value, t('billing')].join('\n')))
+                run({ action: 'login', label: value })
+            },
+            'primary',
+            !!unresolved,
+          )
+          const listHeader = element(app, 'div', '', 'row')
+          element(listHeader, 'h2', t('accounts') + ' · ' + accounts.length)
+          button(listHeader, 'list', () => run({ action: 'list' }))
+          accounts.forEach((a) => item(app, a))
+          const card = element(app, 'section')
+          element(card, 'h2', t('transfer'))
+          element(card, 'small', t('transferHint'))
+          const query = element(card, 'div', '', 'group')
+          const id = entry(query, 'transfer', 36, unresolved || transfer)
+          id.readOnly = !!unresolved
+          button(query, 'status', () => {
+            if (!validID(id.value)) {
+              message = 'transferError'
+              render()
+              return
+            }
+            run({ action: 'status', transfer: id.value })
+          })
+          element(app, 'small', t('ttl'))
+        }
+
+        // No cookies, storage, redirects, retries of writes, or server error text.
+        async function send(body) {
+          const response = await fetch('/manage', {
+            method: 'POST',
+            cache: 'no-store',
+            credentials: 'omit',
+            mode: 'same-origin',
+            redirect: 'error',
+            referrerPolicy: 'no-referrer',
+            signal: controller.signal,
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Owner-Session': token,
+              'X-Owner-Step': String(step),
+            },
+            body: JSON.stringify(body),
+          })
+          if (expired()) throw Error()
+          if (response.status === 425 && !paired && body.action === 'list') return 'waiting'
+          if (response.status === 401 || response.status === 403) throw Error()
+          step++
+          if (!response.ok) return null
+          const data = await response.json()
+          if (
+            expired() ||
+            !data?.host?.startsWith('urn:uuid:') ||
+            !validID(data.host.slice(9)) ||
+            (host && data.host !== host)
+          ) throw Error()
+          if (['login', 'reauth', 'status'].includes(body.action)) {
+            const allowed = body.action === 'status'
+              ? ['committed', 'pending', 'expired', 'cancelled']
+              : ['committed', 'unknown']
+            if (
+              !allowed.includes(data.status) ||
+              !validID(data.transfer) ||
+              (body.action === 'status' && body.transfer !== data.transfer)
+            ) throw Error()
+          }
+          return data
+        }
+        async function run(body) {
+          if (busy || expired()) return
+          busy = true
+          message = body.action === 'login' || body.action === 'reauth' ? 'browser' : 'processing'
+          if (paired) render()
+          try {
+            const result = await send(body)
+            if (result === 'waiting') {
+              poll = setTimeout(() => run({ action: 'list' }), 1500)
+              return
+            }
+            // Always refetch after a write or conflict. Only this read is retried.
+            let list = body.action === 'list' ? result : null
+            if (!list) list = await send({ action: 'list' })
+            if (!list || list === 'waiting' || expired() || (result && list.host !== result.host))
+              throw Error()
+            const records = list.accounts ?? []
+            if (!Array.isArray(records) || records.filter((a) => a.Selected).length > 1) throw Error()
+            const seen = new Set()
+            for (const a of records) {
+              if (
+                !validID(a.ID) ||
+                seen.has(a.ID) ||
+                typeof a.Label !== 'string' ||
+                (a.Scopes != null && !Array.isArray(a.Scopes)) ||
+                !Number.isSafeInteger(a.Version) ||
+                a.Version < 1 ||
+                !Number.isSafeInteger(a.SelectionVersion) ||
+                a.SelectionVersion < 0
+              )
+                throw Error()
+              seen.add(a.ID)
+            }
+            host = list.host
+            accounts = records
+            paired = true
+            code = ''
+            clearTimeout(pairDeadline)
+            if (result?.transfer && validID(result.transfer)) {
+              transfer = result.transfer
+              if (result.status === 'unknown') unresolved = transfer
+              else if (body.action === 'status' && transfer === unresolved && result.status !== 'pending')
+                unresolved = ''
+            }
+            message = !result ? 'failed' : result.status || (body.action === 'list' ? '' : 'done')
+          } catch {
+            end('disconnect')
+          } finally {
+            busy = false
+            if (paired && !ended) render()
+          }
+        }
+        render()
+        run({ action: 'list' })
+      })()
+    </script>
+  </body>
+</html>

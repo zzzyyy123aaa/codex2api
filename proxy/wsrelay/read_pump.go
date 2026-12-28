@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/codex2api/proxy"
 	"github.com/codex2api/proxy/internal/wssteer"
 	"github.com/gorilla/websocket"
 	"github.com/tidwall/gjson"
@@ -209,7 +210,12 @@ func (wc *WsConnection) runReadPump() {
 			if isIdleDroppableMetadataFrame(eventType) {
 				// 连接级元数据帧不属于任何请求，但其中的 codex.rate_limits 是
 				// 上一轮结束后的权威用量信号；在丢弃前交给只做内存更新的 observer。
-				notifyIdleMetadataObserver(wc.account, eventType, payload)
+				// The idle callback has no response object to carry the
+				// handshake generation. Suppress delayed feedback after a
+				// workspace or credential change before entering that path.
+				if wc.quotaRef.AccountID == 0 || proxy.SocketQuotaSourceCurrent(wc.account, wc.quotaRef) {
+					notifyIdleMetadataObserver(wc.account, eventType, payload)
+				}
 				wc.endIdleSniff()
 				wc.touchInbound()
 				continue
@@ -549,6 +555,12 @@ func (wc *WsConnection) cancelUnsentReadLease(requestID string) bool {
 }
 
 func (wc *WsConnection) beginReadLeaseWrite(messageType int) (string, bool, error) {
+	return wc.beginGatedReadLeaseWrite(messageType, "", nil)
+}
+
+// gate must only consume the local, single-use permit. It runs after the last
+// lease validation but before entering writing, while unsent rollback is legal.
+func (wc *WsConnection) beginGatedReadLeaseWrite(messageType int, requestID string, gate func() error) (string, bool, error) {
 	if messageType != websocket.TextMessage && messageType != websocket.BinaryMessage {
 		return "", false, nil
 	}
@@ -566,6 +578,14 @@ func (wc *WsConnection) beginReadLeaseWrite(messageType int) (string, bool, erro
 	}
 	if state.leaseWrite != nil {
 		return "", false, fmt.Errorf("write websocket request: lease %q already has an active write", state.activeLease)
+	}
+	if requestID != "" && state.activeLease != requestID {
+		return "", false, fmt.Errorf("write websocket request: read lease changed")
+	}
+	if gate != nil {
+		if err := gate(); err != nil {
+			return "", false, err
+		}
 	}
 	state.leaseWrite = &readLeaseWriteResult{done: make(chan struct{})}
 	state.leasePhase = readLeaseWriting
@@ -645,7 +665,7 @@ func (wc *WsConnection) completeReadLeaseWrite(leaseID string, writeErr error) e
 		wc.recordReadPumpFailureLocked(state, err, leaseID)
 		state.mu.Unlock()
 		wc.finalizeReadPumpFailure(state)
-		return err
+		return &postWriteLeaseError{err}
 	}
 	if state.activeLease != leaseID || state.leasePhase != readLeaseWriting {
 		err := fmt.Errorf("write websocket request: lease %q changed before commit", leaseID)
@@ -653,7 +673,7 @@ func (wc *WsConnection) completeReadLeaseWrite(leaseID string, writeErr error) e
 		wc.recordReadPumpFailureLocked(state, err, leaseID)
 		state.mu.Unlock()
 		wc.finalizeReadPumpFailure(state)
-		return err
+		return &postWriteLeaseError{err}
 	}
 	state.leasePhase = readLeaseCommitted
 	if state.leaseTerminalQueued {

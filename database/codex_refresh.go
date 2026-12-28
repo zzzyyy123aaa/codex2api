@@ -27,7 +27,10 @@ func codexIdentityCredentialChanged(before, after map[string]any) bool {
 		return false
 	}
 	if credentialStringFromMap(before, "refresh_token") == "" && credentialStringFromMap(after, "refresh_token") == "" {
-		return false
+		// A mapped, access-token-only account also participates in the
+		// generation fence. Replacing its bearer must revoke old permits.
+		return (credentialStringFromMap(before, "account_id") != "" || credentialStringFromMap(after, "account_id") != "") &&
+			credentialStringFromMap(before, "access_token") != credentialStringFromMap(after, "access_token")
 	}
 	for _, key := range []string{"refresh_token", "access_token", "session_token", "upstream_type", "account_id"} {
 		if credentialStringFromMap(before, key) != credentialStringFromMap(after, key) {
@@ -48,6 +51,9 @@ type CodexRefreshAttempt struct {
 }
 
 func (db *DB) ensureCodexRefreshSchema(ctx context.Context) error {
+	if err := db.ensureCodexOutcomes(ctx); err != nil {
+		return err
+	}
 	_, err := db.conn.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS codex_oauth_refresh_attempts (
 		rt_fingerprint TEXT PRIMARY KEY,
 		attempt_id TEXT NOT NULL,
@@ -61,7 +67,7 @@ func (db *DB) codexRefreshRows(ctx context.Context, tx *sql.Tx, rt string) ([]Ac
 	if db.isSQLite() {
 		field, upstream = "json_extract(credentials, '$.refresh_token')", "json_extract(credentials, '$.upstream_type')"
 	}
-	query := `SELECT id, credentials, credential_generation FROM accounts WHERE status <> 'deleted' AND
+	query := `SELECT id, credentials, credential_generation FROM accounts WHERE status <> 'deleted' AND COALESCE(error_message,'') <> 'deleted' AND
 		COALESCE(` + upstream + `, '') IN ('', 'codex') AND ` + field + ` IN ($1, $2) ORDER BY id`
 	if !db.isSQLite() {
 		query += ` FOR UPDATE`
@@ -87,6 +93,17 @@ func (db *DB) codexRefreshRows(ctx context.Context, tx *sql.Tx, rt string) ([]Ac
 // BeginCodexRefresh records intent before the first OAuth request. All routes
 // with the same RT, including disabled routes absent from runtime, participate.
 func (db *DB) BeginCodexRefresh(ctx context.Context, accountID, generation int64, rt string) (*CodexRefreshAttempt, error) {
+	return db.beginCodexRefresh(ctx, accountID, generation, rt, nil, false)
+}
+
+// BeginCheckedCodexRefresh verifies the observed credential and backoff under
+// the same row locks as the RT intent. Background recovery can refresh a
+// cooling account, but an HTTP waiter may not bypass an administrative pause.
+func (db *DB) BeginCheckedCodexRefresh(ctx context.Context, b CodexBearer, rt string, foreground bool) (*CodexRefreshAttempt, error) {
+	return db.beginCodexRefresh(ctx, b.ID, b.Generation, rt, &b, foreground)
+}
+
+func (db *DB) beginCodexRefresh(ctx context.Context, accountID, generation int64, rt string, stamp *CodexBearer, foreground bool) (*CodexRefreshAttempt, error) {
 	rt = strings.TrimSpace(rt)
 	if rt == "" {
 		return nil, errors.New("refresh_token 为空")
@@ -119,6 +136,28 @@ func (db *DB) BeginCodexRefresh(ctx context.Context, accountID, generation int64
 		for _, row := range rows {
 			attempt.Generations[row.ID] = row.CredentialGeneration
 			if row.ID == accountID && row.CredentialGeneration == generation {
+				if stamp != nil {
+					if !stamp.Matches(&row) {
+						return ErrCodexCredentialsChanged
+					}
+					if foreground {
+						var until sql.NullTime
+						var reason string
+						err = tx.QueryRowContext(ctx, "SELECT cooldown_until,COALESCE(cooldown_reason,'') FROM accounts WHERE id=$1 AND enabled=TRUE AND status='active'", accountID).Scan(&until, &reason)
+						if errors.Is(err, sql.ErrNoRows) {
+							return ErrCodexCredentialsChanged
+						}
+						if err != nil {
+							return err
+						}
+						if reason == "unauthorized" || until.Valid && until.Time.After(time.Now()) {
+							return ErrCodexCredentialsChanged
+						}
+					}
+					if err := checkCodexRefreshBackoff(ctx, tx, accountID, generation, row.GetCredential("access_token")); err != nil {
+						return err
+					}
+				}
 				found = true
 			}
 		}
@@ -154,7 +193,7 @@ func (db *DB) FinishCodexRefresh(ctx context.Context, attempt *CodexRefreshAttem
 			// A previous commit may have succeeded while its acknowledgment failed.
 			for id := range attempt.Generations {
 				var raw any
-				if err := tx.QueryRowContext(ctx, `SELECT credentials FROM accounts WHERE id=$1 AND status <> 'deleted'`, id).Scan(&raw); err != nil {
+				if err := tx.QueryRowContext(ctx, `SELECT credentials FROM accounts WHERE id=$1 AND status <> 'deleted' AND COALESCE(error_message,'') <> 'deleted'`, id).Scan(&raw); err != nil {
 					if errors.Is(err, sql.ErrNoRows) {
 						continue
 					}
@@ -204,13 +243,27 @@ func (db *DB) FinishCodexRefresh(ctx context.Context, attempt *CodexRefreshAttem
 
 // FailCodexRefresh keeps the fence for an uncertain result. Only an explicit
 // rejection or a request known not to have reached the server may release it.
-func (db *DB) FailCodexRefresh(ctx context.Context, attempt *CodexRefreshAttempt, message string, uncertain bool) error {
+func (db *DB) FailCodexRefresh(ctx context.Context, attempt *CodexRefreshAttempt, message string, uncertain bool, backoff ...time.Duration) error {
 	return db.withSQLiteWriteLock(ctx, func() error {
 		tx, err := db.conn.BeginTx(ctx, nil)
 		if err != nil {
 			return err
 		}
 		defer tx.Rollback()
+		// Lock in the same order as Finish. A delayed failure must never
+		// overwrite a newer round, even when the provider kept the old RT.
+		query := "SELECT attempt_id FROM codex_oauth_refresh_attempts WHERE rt_fingerprint=$1"
+		if !db.isSQLite() {
+			query += " FOR UPDATE"
+		}
+		var owner string
+		err = tx.QueryRowContext(ctx, query, attempt.Fingerprint).Scan(&owner)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && owner != attempt.ID) {
+			return ErrCodexCredentialsChanged
+		}
+		if err != nil {
+			return err
+		}
 		rows, err := db.codexRefreshRows(ctx, tx, attempt.RefreshToken)
 		if err != nil {
 			return err
@@ -218,6 +271,15 @@ func (db *DB) FailCodexRefresh(ctx context.Context, attempt *CodexRefreshAttempt
 		for _, row := range rows {
 			if expected, ok := attempt.Generations[row.ID]; !ok || expected != row.CredentialGeneration {
 				continue
+			}
+			if !uncertain && len(backoff) > 0 {
+				class := "temporary"
+				if backoff[0] >= time.Hour {
+					class = "permanent"
+				}
+				if err := saveCodexOutcome(ctx, tx, row, attempt.ID, class, time.Now().Add(backoff[0])); err != nil {
+					return err
+				}
 			}
 			row.Credentials["codex_refresh_error"] = message
 			if err := db.writeCodexRefreshCredentials(ctx, tx, row, row.Credentials, false); err != nil {
@@ -298,6 +360,9 @@ func (db *DB) ClearCodexAuthorizationCooldown(ctx context.Context, id, generatio
 			return nil
 		}
 		if _, err = tx.ExecContext(ctx, `UPDATE accounts SET cooldown_reason='', cooldown_until=NULL, error_message='', updated_at=CURRENT_TIMESTAMP WHERE id=$1`, id); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, `DELETE FROM codex_refresh_outcomes WHERE account_id=$1 AND generation=$2 AND failure_class='unauthorized'`, id, generation); err != nil {
 			return err
 		}
 		cleared = true
